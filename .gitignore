@@ -1,0 +1,15 @@
+# pi-relay 容器仓：只纳管跨子仓的说明/设计/计划/证据/脚本。
+# 以下子目录各自是独立 git 仓库：
+/pi-relay-protocol/
+/pi-relay-adapters/
+/pi-relay-core/
+/pi-relay-cli/
+# 本机数据/运行态，不进仓库
+/sessions/
+node_modules/
+*.log
+*.tgz
+.tmp-tests/
+.state/
+.DS_Store
+.pi/boot/
