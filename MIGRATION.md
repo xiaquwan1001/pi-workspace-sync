@@ -1,4 +1,4 @@
-# pi-relay 重构迁移说明
+# pi-relay → pi-workspace-sync 迁移说明
 
 ## 已做（2026-12-22 完成）
 
@@ -22,8 +22,17 @@
 - 旧 `relay.tsv` / `lanes.tsv` 迁移到 `~/.config/pi-relay/registry.tsv` / `lanes.tsv`；`host-tools` 的 `pan-sync` 默认读新路径（保留旧路径回退）。
 - 新对象同步数据仓与配置已用 `pi-relay init` 在本机初始化。
 
-## 上线/部署（后续）
+## v2 改名与范围收敛（2026-12-25）
 
-1. `pi-relay doctor --json` 核对配置来源；按需配置新对象数据仓 remote 与对端收割（SSH/take）参数。
-2. 如需定时任务，在确认配置后用 `pi-relay install --role peer --enable` 生成新单元（入口指向 npm 安装的 `pi-relay`，不写死本机路径）。
-3. 旧 `~/pi-relay` 兼容软链保留指向本容器仓。
+> 设计真源：`docs/pi-workspace-sync-design.md`（用户目录/远端重命名清单见其 §7）。
+
+- 产品名：`pi-relay` → **pi-workspace-sync**（定位：pi 工作状态同步 / 对象同步层；实时控制面归 pi-hub）。
+- npm 四包：`pi-workspace-sync-{protocol,adapters,core,cli}@0.3.0`；CLI bin：`pws`（主）+ `pi-workspace-sync`（长别名），入口 `bin/pws.mjs`。
+- 配置/路径：配置 `~/.config/pi-workspace-sync/config.toml`；数据仓 `~/.local/share/pi-workspace-sync/repo`；状态 `~/.local/state/pi-workspace-sync`；缓存 `~/.cache/pi-workspace-sync`。旧配置 `~/.config/pi-relay/config.toml` 与旧数据仓 `~/pi-relay` 仅只读回退（`doctor` 给迁移提示）。
+- 环境变量：`PWS_*` 为正式映射；旧 `PI_RELAY_*` / `PI_SYNC_*` 经 `LEGACY_ENV_MAP` 只读兼容，`PWS_*` 优先。
+- 对象 schema：`pi-workspace-sync/v1`（旧 schema 对象在 `validateObject` 拒收、`readAllObjects` 跳过并在 `doctor` 告警）。
+- 命令面（v2）：`init / doctor / status / sync / export / import / resolve / rebuild / selftest / pullself`；移除 `save / harvest / take / close / inbox / install` 及 `lanes.mjs` / `hub.mjs` / `shared-data.mjs` / `registry.mjs`。
+- `status` 改为纯本地离线状态（本机 manifest 水位 + 数据仓各设备 object/manifest 计数 + 冲突清单，`--pull` 可选拉仓）；新增 `rebuild` 重建 views/冲突；`init --install --dry-run` 打印 `pws-*.timer` 单元。
+- 零硬编码门禁按各包 `package.json` 的 `name` 前缀 `pi-workspace-sync-` 自动发现目录，目录重命名前后均可跑。
+- 仓目录/软链/GitHub 仓名已对齐 `pi-workspace-sync-*`；本机旧 `pi-relay` 配置/数据/缓存目录已清理；npm 发布 `pi-workspace-sync-{protocol,adapters,core,cli}@0.3.0`（顺序 protocol→adapters→core→cli）。
+

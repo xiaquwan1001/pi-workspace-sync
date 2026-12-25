@@ -5,14 +5,33 @@ import path from 'node:path';
 import process from 'node:process';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
-const TARGETS = [
-  'pi-relay-protocol',
-  'pi-relay-adapters',
-  'pi-relay-core',
-  'pi-relay-cli',
-];
+const PACKAGE_PREFIX = 'pi-workspace-sync-';
+
+// 按各子目录 package.json 的 name 前缀自动发现目标包（不写死目录名，目录改名前后都能跑）。
+function discoverTargets() {
+  const targets = [];
+  for (const name of fs.readdirSync(ROOT)) {
+    if (name.startsWith('.') || name === 'node_modules') continue;
+    const abs = path.join(ROOT, name);
+    let st;
+    try { st = fs.statSync(abs); } catch { continue; }
+    if (!st.isDirectory()) continue;
+    const pkgPath = path.join(abs, 'package.json');
+    if (!fs.existsSync(pkgPath)) continue;
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      const pkgName = typeof pkg?.name === 'string' ? pkg.name : '';
+      if (pkgName.startsWith(PACKAGE_PREFIX)) targets.push(name);
+    } catch {
+      // 忽略非法 package.json（不作为目标）
+    }
+  }
+  return targets.sort();
+}
+
+const TARGETS = discoverTargets();
 const ALLOW = [
-  /^pi-relay-[^/]+\/test\//,
+  /^[^/]+\/test\//,
   /node_modules/,
 ];
 const RULES = [
@@ -55,5 +74,5 @@ if (hits.length) {
   console.error(`hardcode scan: ${hits.length} hit(s) in ${files.length} file(s)`);
   process.exitCode = 1;
 } else {
-  console.log(`hardcode scan: OK (${files.length} files, 0 hit)`);
+  console.log(`hardcode scan: OK (${files.length} files, ${TARGETS.length} packages, 0 hit)`);
 }

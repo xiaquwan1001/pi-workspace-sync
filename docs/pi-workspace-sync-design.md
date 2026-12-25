@@ -1,0 +1,83 @@
+# pi-workspace-sync 改名与范围收敛设计（v2）
+
+> 状态：定稿（覆盖 `docs/implementation-plan.md` 的 D5「保留 pi-relay 名、不引入新名」）。
+> 决策依据：`docs/pi-sync-design.md`（用途与对象模型）、2026-12-25 两份调研（pi 生态跨机状态迁移讨论 + 本地 PC⇄elden 使用记录）。
+> 实施边界：本设计只改**文件内容与包名/命令/路径常量**；**目录名与远程仓名重命名由用户最后执行**（避免 pi 会话索引按 cwd 断裂）。
+
+## 0. 一句话
+
+**pi-workspace-sync 是 pi 的「工作状态同步」工具：把 `~/.pi/agent` 及周边运行态中 git 装不下的进度抽成类型对象，按设备命名空间做离线增量同步，并在另一台设备上重建可用视图。它不是实时转发/接力工具——实时控制面归 pi-hub。**
+
+## 1. 为什么改名（证据）
+
+- 生态：无官方立项；社区个人项目偏向**离线同步**（pi-session-sync 同步 sessions+missions、Syncthing、git 任务板、Celesto push）；实时转发已有 Pi-Remote / issue #11715（`no-action`），且 pi-hub 占据 live handoff。
+- 本地：elden 三通道实测常不可达；`pi-relay` 从未上线（数据仓 `sync/v1` 零提交、无 systemd 单元、无全局 CLI）；真实用过的需求是「平板夜间独立跑 → 上电合流重建」，痛点是设备命名分裂与断电后人工重建现场。
+- 旧 relay 命令（`save/harvest/take/close/inbox`）从未被真实使用，且职责已被 pi-hub / git / tablet-sync 覆盖 → v2 移除，不再背「接力」包袱。
+
+## 2. 名称与包
+
+| 项 | v1（旧） | v2（新） |
+|---|---|---|
+| 产品名 | pi-relay | **pi-workspace-sync** |
+| npm 包 | `pi-relay-{protocol,adapters,core,cli}` | **`pi-workspace-sync-{protocol,adapters,core,cli}`**（`pi-workspace-sync` 已被占用？已 `npm view pi-workspace-sync` = 404，单包名亦空闲） |
+| CLI bin | `pi-relay` | **`pws`**（主）+ `pi-workspace-sync`（长别名），均指向 `bin/pws.mjs` |
+| 配置目录 | `~/.config/pi-relay/` | `~/.config/pi-workspace-sync/` |
+| 数据仓 | `~/.local/share/pi-relay/repo` | `~/.local/share/pi-workspace-sync/repo`（分支仍 `sync/v1`） |
+| 运行态 | `~/.local/state/pi-relay/` | `~/.local/state/pi-workspace-sync/` |
+| 缓存 | `~/.cache/pi-relay/` | `~/.cache/pi-workspace-sync/` |
+| 环境变量 | `PI_RELAY_*` / `PI_SYNC_*` | **`PWS_*`**（`PWS_CONFIG_DIR` / `PWS_DATA_DIR` / `PWS_STATE_DIR` / `PWS_INBOX_DIR` / `PWS_DEVICE_ID` / `PWS_BRANCH` 等；旧 `PI_RELAY_*`/`PI_SYNC_*` 仅作只读兼容映射） |
+| 对象 schema | `pi-sync/v1` | **`pi-workspace-sync/v1`** |
+| systemd 单元 | `pi-relay-*.timer` | `pws-*.timer`（`init --install` 生成，v1 的 `install` 命令不再单独存在，合入 `init`；仅打印/dry-run） |
+
+包间依赖仍声明 `latest`；版本统一升 **0.3.0**（破坏性改名）。
+
+## 3. 命令面（v2）
+
+| 命令 | 作用 | 副作用 |
+|---|---|---|
+| `pws init` | 生成配置（含稳定 `device.id` UUID + aliases）、数据仓目录、epoch；`--install --dry-run` 打印 systemd 单元 | 写配置/state；不联网 |
+| `pws doctor` | 有效配置、来源、路径体检、设备身份归一、legacy 回退项 | 只读 |
+| `pws status` | 本机同步水位 + 数据仓各设备 manifest/object 计数 + 待裁决冲突（**纯本地，不做 ssh 探测**） | 只读（`--pull` 可选拉仓） |
+| `pws sync` | 跑启用的 adapter → 对象信封（`objects/<kind>/<deviceId>/`）→ 重建 `views/` → git publish（`--no-net`/`--pull-only`/`--push-only`/`--kind`/`--adapter`） | 写数据仓/state；可联网 |
+| `pws export` | 导出对象信封到 stdout/目录（不写仓、不联网） | 只读 |
+| `pws import` | 显式写回本机；v1 `writableKinds=[]` 一律拒绝并退出 1（`--dry-run` 只列将写项） | 默认无写 |
+| `pws resolve` | 列出/裁决冲突（`--list` / `--pick <local|remote|hash>`） | 写 views/state |
+| `pws rebuild` | 从 `objects/` 重新计算全部 `views/` 与冲突清单（可丢弃重建；`--kind` 限定） | 写数据仓 views/state |
+| `pws selftest` | 本地夹具自检（无网络） | 无 |
+| `pws pullself` | 仅拉取共享数据仓（保留，供定时器） | 写数据仓/state；联网 |
+
+**移除**：`save`、`harvest`、`take`、`close`、`inbox`、`install`。对应模块与测试一并删除；`lanes.mjs`/`hub.mjs`/`shared-data.mjs` 删除（`registry.mjs`/`gitops.mjs` 仅保留 `sync`/`publish` 需要的部分；无引用即删）。协议里 `COMMANDS` 表同步为上述命令。
+
+## 4. 配置契约（v2）
+
+`~/.config/pi-workspace-sync/config.toml` 顶层保留并简化：
+- `device = { id = "<uuid>", aliases = ["pc","xuqianhui"]（示例，实际由 init/用户填）, hub_device_id = "" }`
+- `sync = { repo_dir, objects_max_kb=256, max_blob_mb=0, text_clip=4000, push_retries=3, stale_presence_min=15, adapters_enabled=[7 个] }`
+- `writeback = { allow = [] }`
+- `pi = { sessions_dir, auto_next_dir, agent_dir, taskboard_db, session_history_dir, mailbox_dir, pi_hub_dir, handoff_state_dir, session_locks_dir, session_integrity_dir, mustdo_dir }`
+- `legacy = { repo_dir = "~/pi-relay", read_fallback = true }`（只读回退旧 `status/next` 展示，不写）
+- `schedule = { save_every_min, harvest_at… }` 精简为 `sync_every_min`；`ssh/lanes/registry/hub/take/save/harvest/host/peer/hosts` 等旧键解析时**容忍但不使用**，`doctor` 标 `deprecated`。
+- adapter 7 个不变：`auto-next`、`auto-session`、`session-index`、`session-history`、`handoff-pointer`、`mailbox-presence`、`taskboard`。
+
+## 5. 迁移与兼容
+
+- 读旧配置：若新配置目录不存在但旧 `~/.config/pi-relay/config.toml` 存在，`loadConfig` 只读解析并在 `doctor` 提示「迁移到新路径」（不自动搬文件）。
+- 旧 `PI_RELAY_*`/`PI_SYNC_*` 环境变量保留映射（`LEGACY_ENV_MAP`），新 `PWS_*` 优先。
+- 旧数据仓（`~/pi-relay` / `~/.local/share/pi-relay/repo`）只读回退，不删不改。
+- 对象 schema 字符串变更：旧 `pi-sync/v1` 对象在 `validateObject` 中拒收（从未上线，无迁移负担）；`readAllObjects` 对旧 schema 跳过并计入 `doctor` 警告。
+- **零硬编码门禁**：`scripts/check-hardcode.mjs` 目标目录改为按各包 `package.json` 的 `name` 前缀 `pi-workspace-sync-` 自动发现（不再写死目录名），保证目录重命名前后都能跑。
+
+## 6. 实施切片（给子代理）
+
+1. **协议 + 适配层**：`pi-workspace-sync-protocol`、`-adapters` 包名/导入/描述/README；schema 常量、`COMMANDS`、`DEFAULTS`（去 relay 字段，加 `PWS_*` 映射）；7 个 adapter 的包引用与路径默认值。
+2. **core**：包名/导入/描述；默认路径改新 XDG 名；删除 relay 命令模块与 `lanes/hub/shared-data` 及无引用模块；重写 `status`（离线）、`init`（含 `--install --dry-run` 单元模板、device UUID、epoch）、新增 `rebuild` 命令；`sync/engine` 与 `publish` 去 relay 依赖；`selftest` 改命令面与路径；测试更新（删除 relay 专属用例，新增/保留 sync/adapters/protocol/hardening/rebuild 用例）。
+3. **cli + 文档 + 脚本**：`bin/pws.mjs`、`package.json`（bin/名称/版本/仓库 URL 指向新仓名）、`usage()` 文案（定位写「pi 工作状态同步」）；四包 README、容器仓 `README.md`、`MIGRATION.md` 增补 v2 改名片；`scripts/check-hardcode.mjs` 目录自动发现；容器仓 `AGENTS.md` 保留说明。
+4. **验证**：`node --test pi-relay-core/test/*.test.mjs`（目录名用户重命名前不变）、`node pi-relay-cli/bin/pws.mjs selftest`、`node scripts/check-hardcode.mjs`、`npm pack --dry-run` 四包。
+5. **不动**：四个子仓目录名、容器仓根目录名、`node_modules` 软链、git remote、不安装全局、不联网、不提交（除非用户另说）。
+
+## 7. 用户最后一步（目录/远端重命名清单）
+
+1. 容器仓 `pi-relay/` → `pi-workspace-sync/`；四个子仓目录 `pi-relay-{protocol,adapters,core,cli}` → `pi-workspace-sync-*`。
+2. 重建 `node_modules` 软链（`../../pi-workspace-sync-*`）。
+3. 四个 GitHub 仓改名（`xiaquwan1001/pi-workspace-sync-*`）并对齐 package.json 的 repository URL；npm 发布 `pi-workspace-sync-{protocol,adapters,core,cli}@0.3.0`（顺序 protocol→adapters→core→cli）。
+4. 旧 `~/.config/pi-relay/` 配置迁移到 `~/.config/pi-workspace-sync/`（可选，`doctor` 会给提示）；旧数据仓可留作只读回退。
