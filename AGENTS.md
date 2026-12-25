@@ -4,7 +4,8 @@ PC ⇄ elden 双机接力 + pi 进度同步套件。产品已拆成四个独立 
 `pi-relay-protocol/`（契约包）、`pi-relay-adapters/`（只读适配层）、`pi-relay-core/`（核心/命令）、`pi-relay-cli/`（唯一 CLI）。
 子仓各自独立 git 与远端；本目录是跨子仓容器仓，只放说明、设计/迁移文档、计划与证据。
 
-- 仓布局与安装/验证命令见 `README.md`；迁移记录见 `MIGRATION.md`；v1 门禁见 `.pi/plans/pi-relay-sync-v1/gate.sh`。
+- 仓布局与安装/验证命令见 `README.md`；迁移记录见 `MIGRATION.md`；验证走 `node --test pi-relay-core/test/*.test.mjs`、`node pi-relay-cli/bin/pi-relay.mjs selftest` 与 `node scripts/check-hardcode.mjs`。
+- 四包内部依赖声明统一用 `latest`（不锁精确版本）；本仓与四个子仓都不保留 `package-lock.json`。
 - 跨仓本地解析：兄弟仓路径（`../pi-relay-*`）+ 各包 `node_modules` 软链；测试命令从套件根执行。
 - 零硬编码门禁：`node scripts/check-hardcode.mjs`（代码与包 README 不得写死本机用户/绝对 home/IP/托管远端）。
 - 提交禁 `git add -A`：容器仓只跟踪说明/文档/计划/脚本，四个子仓目录在 `.gitignore` 中。

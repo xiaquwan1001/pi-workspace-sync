@@ -38,6 +38,8 @@ pi-relay selftest                # 本地夹具自检（无网络）
 
 ```bash
 # 并排兄弟仓解析：各包 node_modules 指向兄弟仓（本地开发一次性建立）
+mkdir -p pi-relay-adapters/node_modules pi-relay-core/node_modules pi-relay-cli/node_modules
+ln -sfn ../../pi-relay-protocol pi-relay-adapters/node_modules/pi-relay-protocol
 ln -sfn ../../pi-relay-protocol pi-relay-core/node_modules/pi-relay-protocol
 ln -sfn ../../pi-relay-adapters pi-relay-core/node_modules/pi-relay-adapters
 ln -sfn ../../pi-relay-core     pi-relay-cli/node_modules/pi-relay-core
@@ -45,11 +47,12 @@ ln -sfn ../../pi-relay-protocol pi-relay-cli/node_modules/pi-relay-protocol
 node --test pi-relay-core/test/*.test.mjs
 node pi-relay-cli/bin/pi-relay.mjs selftest
 node scripts/check-hardcode.mjs
-bash .pi/plans/pi-relay-sync-v1/gate.sh
 ```
+
+四包的内部依赖均声明 `latest`（不锁精确版本，本仓不保留 `package-lock.json`）；发布顺序固定为
+protocol → adapters → core → cli。
 
 ## 历史与归档
 
 - `docs/pi-sync-design.md`、`docs/implementation-plan.md`：对象同步层 v1 设计与实施计划（历史设计稿，含当时 `~/pi-relay` 旧仓审计数据）。
 - `MIGRATION.md`：旧单仓部署包 → npm 四包 + 四仓解耦的迁移记录与已完成状态。
-- `.pi/plans/pi-relay-sync-v1/`：v1 计划、门禁与三轮复核证据。
