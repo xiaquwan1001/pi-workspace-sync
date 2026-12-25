@@ -2,38 +2,9 @@
 // 零硬编码自检：代码面不得写死本机用户名、绝对 home、固定 IP、托管远端地址或 systemd 绝对路径。
 import fs from 'node:fs';
 import path from 'node:path';
-import process from 'node:process';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
-const PACKAGE_PREFIX = 'pi-workspace-sync-';
-
-// 按各子目录 package.json 的 name 前缀自动发现目标包（不写死目录名，目录改名前后都能跑）。
-function discoverTargets() {
-  const targets = [];
-  for (const name of fs.readdirSync(ROOT)) {
-    if (name.startsWith('.') || name === 'node_modules') continue;
-    const abs = path.join(ROOT, name);
-    let st;
-    try { st = fs.statSync(abs); } catch { continue; }
-    if (!st.isDirectory()) continue;
-    const pkgPath = path.join(abs, 'package.json');
-    if (!fs.existsSync(pkgPath)) continue;
-    try {
-      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-      const pkgName = typeof pkg?.name === 'string' ? pkg.name : '';
-      if (pkgName.startsWith(PACKAGE_PREFIX)) targets.push(name);
-    } catch {
-      // 忽略非法 package.json（不作为目标）
-    }
-  }
-  return targets.sort();
-}
-
-const TARGETS = discoverTargets();
-const ALLOW = [
-  /^[^/]+\/test\//,
-  /node_modules/,
-];
+const TARGETS = ['bin', 'src', 'index.mjs', 'package.json', 'README.md'];
 const RULES = [
   { name: 'absolute-home', re: /\/home\//, hint: '不要写死 /home/...，用 home/env/配置推导' },
   { name: 'local-username', re: /\bxuqianhui\b/i, hint: '不要写死本机用户名' },
@@ -55,7 +26,6 @@ function walk(rel) {
 const files = TARGETS.flatMap(walk).filter((rel) => /\.(mjs|js|json)$/.test(rel) || /(^|\/)README\.md$/.test(rel));
 const hits = [];
 for (const rel of files) {
-  if (ALLOW.some((re) => re.test(rel))) continue;
   const text = fs.readFileSync(path.join(ROOT, rel), 'utf8');
   const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i += 1) {
@@ -74,5 +44,5 @@ if (hits.length) {
   console.error(`hardcode scan: ${hits.length} hit(s) in ${files.length} file(s)`);
   process.exitCode = 1;
 } else {
-  console.log(`hardcode scan: OK (${files.length} files, ${TARGETS.length} packages, 0 hit)`);
+  console.log(`hardcode scan: OK (${files.length} files, 1 package, 0 hit)`);
 }

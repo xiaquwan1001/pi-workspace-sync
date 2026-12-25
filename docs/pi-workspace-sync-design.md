@@ -1,6 +1,7 @@
 # pi-workspace-sync 改名与范围收敛设计（v2）
 
 > 状态：定稿（覆盖 `docs/implementation-plan.md` 的 D5「保留 pi-relay 名、不引入新名」）。
+> 后续 v3 调整：四个子仓/四个 npm 包已合并为本仓单包 `pi-workspace-sync`（保留 `src/protocol`、`src/adapters`、`src/core` 目录分层与 `pws` CLI），下文 §2/§6/§7 中关于四仓/四包的描述为历史记录。
 > 决策依据：`docs/pi-sync-design.md`（用途与对象模型）、2026-12-25 两份调研（pi 生态跨机状态迁移讨论 + 本地 PC⇄elden 使用记录）。
 > 实施边界：本设计只改**文件内容与包名/命令/路径常量**；**目录名与远程仓名重命名由用户最后执行**（避免 pi 会话索引按 cwd 断裂）。
 

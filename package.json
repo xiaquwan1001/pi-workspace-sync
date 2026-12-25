@@ -1,0 +1,46 @@
+{
+  "name": "pi-workspace-sync",
+  "version": "0.4.0",
+  "type": "module",
+  "description": "pi 工作状态同步（对象同步层）：把 ~/.pi/agent 及周边运行态抽成类型对象做离线增量同步，并重建可用视图",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xiaquwan1001/pi-workspace-sync.git"
+  },
+  "homepage": "https://github.com/xiaquwan1001/pi-workspace-sync#readme",
+  "bugs": {
+    "url": "https://github.com/xiaquwan1001/pi-workspace-sync/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./protocol": "./src/protocol/index.mjs",
+    "./adapters": "./src/adapters/index.mjs",
+    "./core": "./src/core/index.mjs",
+    "./*": "./*"
+  },
+  "bin": {
+    "pws": "./bin/pws.mjs",
+    "pi-workspace-sync": "./bin/pws.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "index.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.19"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "selftest": "node bin/pws.mjs selftest",
+    "check": "node bin/pws.mjs --help",
+    "hardcode": "node scripts/check-hardcode.mjs"
+  }
+}

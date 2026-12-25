@@ -1,0 +1,21 @@
+// pi-workspace-sync-core 聚合出口：协议之外的配置、锁、发布、对象同步引擎与命令实现。
+export * as config from './config.mjs';
+export * as util from './util.mjs';
+export * as locks from './locks.mjs';
+export * as gitops from './gitops.mjs';
+export * as publish from './publish.mjs';
+export * as syncStore from './sync/store.mjs';
+export * as syncManifest from './sync/manifest.mjs';
+export * as syncMerge from './sync/merge.mjs';
+export * as syncViews from './sync/views.mjs';
+export * as syncEngineMod from './sync/engine.mjs';
+export { runStatus } from './commands/status.mjs';
+export { runInit } from './commands/init.mjs';
+export { runDoctor } from './commands/doctor.mjs';
+export { runSync } from './commands/sync.mjs';
+export { runExport } from './commands/export.mjs';
+export { runImport, WRITABLE_KINDS } from './commands/import.mjs';
+export { runResolve } from './commands/resolve.mjs';
+export { runRebuild } from './commands/rebuild.mjs';
+export { syncEngine } from './sync/engine.mjs';
+export { runSelftest } from './selftest.mjs';
