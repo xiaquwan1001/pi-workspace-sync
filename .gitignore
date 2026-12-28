@@ -7,3 +7,4 @@ node_modules/
 .state/
 .DS_Store
 .pi/boot/
+package-lock.json
