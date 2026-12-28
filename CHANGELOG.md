@@ -1,0 +1,22 @@
+# Changelog
+
+版本号与 `package.json` 同步；发布点对应 git tag `v<version>`。四包时代（`pi-workspace-sync-*@0.3.x`）的迁移说明见 `docs/` 与本仓历史提交。
+
+## 0.4.2 — 2026-12-28
+
+- 防止同步水位倒退：恢复旧副本后再同步以 pull 得到的同设备水位为准，不回退 manifest 与 epoch。
+- 历史裁决不再复用：`resolve --pick` 只对裁决时的版本集合生效，未选设备更新或租约到期后 `rebuild` 重新判定冲突；已过期的租约不能被选取。
+- 对象键边界：按 `encodeURIComponent` 后的文件名字节数判定 200 码元 / 255 字节上限，超限键单独计 `invalid` 而不中断整批；含 `.tmp-` 的合法设备名/键不再被误当原子写残片丢弃。
+- `rebuild --kind` 不再让目录与信封 kind 不符的对象写出其他类型视图；冲突统计不依赖 `stateDir`，同一冲突重建不刷新创建时间或重写文件。
+- `resolve local` 在多个设备给出相同值时保留选中的设备身份；`updatedAt` 按时刻而非时区字符串排序。
+- CLI：`--version`/usage 显示包版本（此前误显协议版本）；`pws --help` 退出 `0`，无命令退出 `2`。
+
+## 0.4.1 — 2026-12-28
+
+- 只读会话解析迁移到同生态零依赖库 `pi-session-jsonl`（`>=0.1.0`，本仓唯一 npm 依赖），`session-index` 与 `scan` 复用共享解析实现。
+- 本地验证可把 sibling checkout 软链到 `node_modules/pi-session-jsonl`；本仓仍不保留 `package-lock.json`。
+
+## 0.4.0 — 2026-12-25
+
+- 合并四仓四包（`pi-workspace-sync-{protocol,adapters,core,cli}@0.3.x`）为单仓单包 `pi-workspace-sync`，CLI 主名为 `pws`（长别名 `pi-workspace-sync`），入口 `bin/pws.mjs`。
+- 目录按职责分为 `src/protocol/`、`src/adapters/`、`src/core/`、`bin/`、`test/`、`docs/`、`scripts/`；对象同步层仍为离线增量模型，实时控制面不属本仓。
