@@ -8,7 +8,7 @@ import path from 'node:path';
 import { makeEnvelope, validateObject } from '../src/protocol/index.mjs';
 import { loadConfig } from '../src/core/config.mjs';
 import { LockBusyError, acquireLock } from '../src/core/locks.mjs';
-import { readAllObjects, writeObjects } from '../src/core/sync/store.mjs';
+import { readAllObjects, writeEpoch, writeObjects } from '../src/core/sync/store.mjs';
 import { buildViews } from '../src/core/sync/views.mjs';
 import { mergeGroup } from '../src/core/sync/merge.mjs';
 import { syncEngine } from '../src/core/sync/engine.mjs';
@@ -206,6 +206,43 @@ test('幂等增量：第二次 0 新对象，改 1 个 next 仅 +1 且 hash 去�
   assert.equal(r4.manifest.after, r4.manifest.before);
 });
 
+test('恢复旧副本后同步：以 pull 得到的同设备水位为准，不回退 manifest 和 epoch', async (t) => {
+  const deviceId = 'dev-a';
+  const c = cmdFor({ tag: 'restore', deviceId });
+  t.after(() => fs.rmSync(c.root, { recursive: true, force: true }));
+  // 两个副本和裸仓全在临时目录。先备份，再让原副本向前推进。
+  const backup = path.join(c.root, 'backup');
+  gitRun(c.root, ['clone', '-q', '-b', c.branch, c.remote, backup]);
+  const cfgCtx = cfgFor(path.join(c.root, 'restore'), {
+    deviceId, repoDir: backup, stateDir: path.join(c.root, 'state-restore'), branch: c.branch,
+  });
+  writeEpoch(c.repo, deviceId, { version: 2, deviceId, epoch: 7 });
+  const obj = nextObj(deviceId, 'k', 'v1', '2026-01-01T00:00:00.000Z');
+  const adapters = async () => [obj];
+  const first = await syncEngine({ cfgCtx: c.cfgCtx, adapters });
+  assert.equal(first.rc, 0);
+  assert.equal(first.manifest.after, 1);
+
+  const replay = await syncEngine({ cfgCtx, adapters });
+  assert.equal(replay.rc, 0);
+  assert.equal(replay.pull.strategy, 'ff-only');
+  assert.equal(replay.written, 0);
+  assert.deepEqual(replay.manifest, { seq: 1, before: 1, after: 1 });
+  assert.equal(replay.epoch, 7);
+  assert.equal(replay.commit.committed, false, '幂等重放不应产生回退水位的提交');
+  for (const name of ['manifest', 'epoch']) {
+    const file = path.join('sync', `${name}-${deviceId}.json`);
+    assert.deepEqual(await readJsonFile(path.join(backup, file)), await readJsonFile(path.join(c.repo, file)));
+  }
+
+  const changed = nextObj(deviceId, 'k', 'v2', '2026-01-02T00:00:00.000Z');
+  const updated = await syncEngine({ cfgCtx: c.cfgCtx, adapters: async () => [changed] });
+  assert.equal(updated.manifest.after, 2);
+  const pulled = await syncEngine({ cfgCtx, pullOnly: true });
+  assert.equal(pulled.rc, 0);
+  assert.deepEqual(pulled.manifest, { seq: 2, before: 2, after: 2 });
+});
+
 test('taskboard CAS 同 task 双 version+1 进 conflicts 不静默覆盖；终态保护与 lease 争抢告警', async () => {
   const c = cmdFor({ tag: 'cas', deviceId: 'dev-a' });
   const stateB = path.join(c.root, 'state-dev-b');
@@ -310,6 +347,12 @@ test('断网/远端不可达降级 rc=3 且本地进度保留；journal 落在 s
   assert.ok(tracked.includes('objects/auto.next/dev-a/offline-1.json'), 'local commit retained');
   assert.ok(fs.existsSync(path.join(stateDir, 'journal-dev-a.jsonl')), 'journal in state dir');
   assert.ok(!fs.existsSync(path.join(repo, 'journal-dev-a.jsonl')));
+  // 仅拉取失败时也如实报告降级，并返回保留的本地水位。
+  const pulled = await syncEngine({ cfgCtx, pullOnly: true });
+  assert.equal(pulled.rc, 3);
+  assert.equal(pulled.ok, false);
+  assert.equal(pulled.degraded, true);
+  assert.equal(pulled.manifest.after, res.manifest.after);
   // runSync 返回 3
   const rc = await runSync({ cfgCtx, args: { noNet: false }, say: () => {}, warn: () => {}, quiet: true });
   assert.equal(rc, 3);

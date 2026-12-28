@@ -295,12 +295,23 @@ export async function syncEngine({
   const nowIso = new Date(nowMs).toISOString();
 
   return withLock(stateDir, 'sync', 'sync', async () => {
+    const gitRepo = isGitRepo(repoRoot);
+    const remotes = gitRepo ? remoteNameList(repoRoot) : [];
+    const hasRemote = remotes.includes(remote);
+
+    // 1) pull 后再读水位，避免旧副本用拉取前的 manifest/epoch 覆盖刚取回的进度。
+    let pull = { rc: 0, skipped: true };
+    if (!pushOnly && !noNet && !dryRun) {
+      pull = gitRepo && hasRemote
+        ? pullFromRemote(repoRoot, remote, branch)
+        : { rc: 0, skipped: true, reason: gitRepo ? `no-remote:${remote}` : 'not-git' };
+    }
     const existingEpoch = readEpoch(repoRoot, deviceId);
     const epoch = Number.isFinite(existingEpoch?.epoch) ? existingEpoch.epoch : 1;
     const manifestPrev = readManifest(repoRoot, deviceId, { epoch });
     const out = {
-      ok: true,
-      degraded: false,
+      ok: pull.rc === 0,
+      degraded: pull.rc !== 0,
       rc: EXIT.OK,
       dry_run: Boolean(dryRun),
       no_net: Boolean(noNet),
@@ -320,23 +331,9 @@ export async function syncEngine({
       pruned: [],
       git_empty_objects: [],
       manifest: { seq: manifestPrev.seq, before: manifestPrev.seq, after: manifestPrev.seq },
-      pull: { rc: 0, skipped: true },
+      pull,
       push: { rc: 0, skipped: true, remotes: [] },
     };
-    const gitRepo = isGitRepo(repoRoot);
-    const remotes = gitRepo ? remoteNameList(repoRoot) : [];
-    const hasRemote = remotes.includes(remote);
-
-    // 1) pull（失败降级，本地进度继续保留）
-    if (!pushOnly && !noNet && !dryRun) {
-      if (gitRepo && hasRemote) {
-        const pull = pullFromRemote(repoRoot, remote, branch);
-        out.pull = pull;
-        if (pull.rc !== 0) out.degraded = true;
-      } else {
-        out.pull = { rc: 0, skipped: true, reason: gitRepo ? `no-remote:${remote}` : 'not-git' };
-      }
-    }
 
     if (pullOnly) {
       out.rc = out.degraded ? EXIT.DEGRADED : EXIT.OK;

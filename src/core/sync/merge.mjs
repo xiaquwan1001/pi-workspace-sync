@@ -80,7 +80,7 @@ function makeBaseView(kind, key, entries) {
     key,
     strategy: KINDS[kind]?.mergeStrategy || 'unknown',
     scope: KINDS[kind]?.scope || 'shared',
-    updatedAt: entries.reduce((acc, e) => (e.at && e.at > acc ? e.at : acc), ''),
+    updatedAt: pickMax(entries)?.at || '',
     versions: sortEntries(entries).map(publicVersion),
     winner: null,
     value: null,
@@ -98,23 +98,25 @@ function distinctDevices(entries) {
 
 function findPreferred(entries, preferred) {
   if (!preferred) return null;
-  return entries.find((e) => e.hash === preferred) || null;
+  // hash 只覆盖 value，多个设备可以拥有相同内容。兼容旧的纯 hash 调用。
+  const { hash, deviceId } = typeof preferred === 'string' ? { hash: preferred } : preferred;
+  return entries.find((e) => e.hash === hash && (!deviceId || e.deviceId === deviceId)) || null;
 }
 
-function buildConflict(kind, key, entries, { winner, conflicts }) {
+function buildConflict(kind, key, entries, { winner, conflicts, now = Date.now() }) {
   return {
     schema: CONFLICT_SCHEMA,
     kind,
     key,
     strategy: KINDS[kind]?.mergeStrategy || 'unknown',
-    createdAt: new Date().toISOString(),
+    createdAt: new Date(now).toISOString(),
     winner: winner ? { hash: winner.hash, deviceId: winner.deviceId, at: winner.at } : null,
     conflicts,
     versions: sortEntries(entries).map(publicVersion),
   };
 }
 
-function mergeLww(kind, key, entries, { preferred = null } = {}) {
+function mergeLww(kind, key, entries, { preferred = null, now } = {}) {
   const view = makeBaseView(kind, key, entries);
   let winner = pickMax(entries);
   const hashes = distinctHashes(entries);
@@ -139,7 +141,7 @@ function mergeLww(kind, key, entries, { preferred = null } = {}) {
   return {
     view,
     conflict: conflictEntries.length && !picked
-      ? buildConflict(kind, key, entries, { winner, conflicts: conflictEntries })
+      ? buildConflict(kind, key, entries, { winner, conflicts: conflictEntries, now })
       : null,
   };
 }
@@ -177,7 +179,7 @@ function mergeSetLike(kind, key, entries) {
   return { view, conflict: null };
 }
 
-function mergeCas(kind, key, entries, { preferred = null } = {}) {
+function mergeCas(kind, key, entries, { preferred = null, now } = {}) {
   const view = makeBaseView(kind, key, entries);
   view.strategy = 'cas';
   const cmpCas = (a, b) => {
@@ -229,7 +231,7 @@ function mergeCas(kind, key, entries, { preferred = null } = {}) {
   return {
     view,
     conflict: conflictEntries.length && !picked
-      ? buildConflict(kind, key, entries, { winner, conflicts: conflictEntries })
+      ? buildConflict(kind, key, entries, { winner, conflicts: conflictEntries, now })
       : null,
   };
 }
@@ -280,7 +282,10 @@ function mergeLease(kind, key, entries, { now = Date.now(), preferred = null } =
   if (active.length === 1) {
     winner = entries.find((e) => e.hash === active[0].sourceHash) || pickMax(entries);
   }
-  const picked = findPreferred(entries, preferred);
+  // TTL 会在对象版本未变时淘汰声明；历史裁决也不能复活已过期的租约。
+  const preferredEntry = findPreferred(entries, preferred);
+  const picked = preferredEntry && active.some((d) => d.sourceHash === preferredEntry.hash)
+    ? preferredEntry : null;
   if (picked) { winner = picked; view.resolved = true; }
   view.winner = winner
     ? { hash: winner.hash, deviceId: winner.deviceId, at: winner.at }
@@ -295,7 +300,7 @@ function mergeLease(kind, key, entries, { now = Date.now(), preferred = null } =
   return {
     view,
     conflict: conflictEntries.length && !picked
-      ? buildConflict(kind, key, entries, { winner, conflicts: conflictEntries })
+      ? buildConflict(kind, key, entries, { winner, conflicts: conflictEntries, now })
       : null,
   };
 }

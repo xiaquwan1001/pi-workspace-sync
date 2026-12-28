@@ -28,7 +28,8 @@ test('CLI bin 经 npm 风格的软链调用仍能执行', () => {
     fs.symlinkSync(BIN_PATH, link);
     const res = spawnSync(process.execPath, [link, '--version'], { encoding: 'utf8' });
     assert.equal(res.status, 0, res.stderr);
-    assert.match(res.stdout, /^pi-workspace-sync \d+/);
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
+    assert.equal(res.stdout.trim(), `pi-workspace-sync ${pkg.version}`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

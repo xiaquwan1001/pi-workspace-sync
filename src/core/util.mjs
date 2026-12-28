@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { EXIT } from '../protocol/index.mjs';
@@ -33,9 +34,15 @@ export function readJson(p, fallback = null) {
 
 export function writeTextAtomic(target, text) {
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
-  fs.writeFileSync(tmp, text, 'utf8');
-  fs.renameSync(tmp, target);
+  // 同目录短临时名，目标分量接近 NAME_MAX 时也能原子替换。
+  const tmp = path.join(path.dirname(target), `.tmp-${randomUUID()}`);
+  try {
+    fs.writeFileSync(tmp, text, 'utf8');
+    fs.renameSync(tmp, target);
+  } catch (error) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* 保留首次写入错误 */ }
+    throw error;
+  }
   return target;
 }
 

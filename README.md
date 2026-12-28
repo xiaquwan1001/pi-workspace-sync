@@ -34,6 +34,10 @@ pws selftest                              # 本地夹具自检（无网络）
 配置与数据分离：配置 `~/.config/pi-workspace-sync/config.toml`；数据仓 `~/.local/share/pi-workspace-sync/repo`（分支 `sync/v1`）；状态/锁/journal/冲突 `~/.local/state/pi-workspace-sync`；inbox `~/.cache/pi-workspace-sync/inbox`。
 旧配置 `~/.config/pi-relay/config.toml` 与旧数据仓 `~/pi-relay` 仅作只读回退，不删不改。
 
+对象键最长 200 个 UTF-16 码元，且经过 `encodeURIComponent` 编码、加上 `.json` 后的文件名不能超过 255 字节。无法落盘的键计入 `invalid`，不影响同批其他对象。
+
+`pws resolve --pick local` 或 `--pick remote` 只裁决当前版本和冲突集合。设备提交新版本或租约到期后，重建会重新判断冲突；不能选取已过期的租约。
+
 ## 验证
 
 ```bash

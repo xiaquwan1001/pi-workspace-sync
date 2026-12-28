@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
+import manifest from '../package.json' with { type: 'json' };
 import { COMMANDS, PROTOCOL_VERSION, validateConfig } from '../src/protocol/index.mjs';
 import { ConfigError, loadConfig } from '../src/core/config.mjs';
 import { runSelftest } from '../src/core/selftest.mjs';
@@ -28,7 +29,7 @@ const COMMAND_FUNCS = {
 };
 
 function usage() {
-  return `pws ${PROTOCOL_VERSION} — pi 工作状态同步（对象同步层）
+  return `pws ${manifest.version} — pi 工作状态同步（对象同步层，协议 v${PROTOCOL_VERSION}）
 
 用法: pws <command> [options]
 
@@ -122,8 +123,8 @@ export async function main(argv = process.argv.slice(2), { say = console.log, wa
     return 2;
   }
   const command = args._[0];
-  if (args.version) { say(`pi-workspace-sync ${PROTOCOL_VERSION}`); return 0; }
-  if (!command || args.help) { say(usage()); return command ? 0 : 2; }
+  if (args.version) { say(`pi-workspace-sync ${manifest.version}`); return 0; }
+  if (!command || args.help) { say(usage()); return args.help ? 0 : 2; }
   if (command === 'selftest') {
     try { return await runSelftest({ say, args }); } catch (err) { warn(String(err.message || err)); return 1; }
   }

@@ -66,8 +66,10 @@ test('--help 定位「pi 工作状态同步」并列出 v2 命令与选项（无
   const { rc, out } = await runCli(['init', '--help'], home);
   assert.equal(rc, 0);
   const bare = await runCli(['--help'], home);
-  assert.equal(bare.rc, 2);
+  assert.equal(bare.rc, 0);
   assert.equal(bare.out, out);
+  assert.equal((await runCli([], home)).rc, 2, '省略命令且未请求帮助时仍报用法错误');
+  assert.match(out, /协议 v2/);
   assert.match(out, /pi 工作状态同步/);
   for (const cmd of V2_COMMANDS) {
     assert.match(out, new RegExp(`^\\s+${cmd}\\s`, 'm'), `usage 缺少命令 ${cmd}`);

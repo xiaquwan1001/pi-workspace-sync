@@ -1,4 +1,5 @@
 // views 派生与冲突元数据：从全部设备 objects 重建，确定性可重放；冲突双留 + winner + conflicts 数组。
+import { isDeepStrictEqual } from 'node:util';
 import {
   clearConflict,
   listConflicts,
@@ -8,15 +9,18 @@ import {
   writeConflict,
   writeView,
 } from './store.mjs';
-import { CONFLICT_SCHEMA, VIEW_SCHEMA, compareLww, mergeGroup, normalizeEntry } from './merge.mjs';
+import { compareLww, mergeGroup, normalizeEntry } from './merge.mjs';
 
-function resolutionMap(stateDir) {
-  const map = new Map();
-  for (const item of listConflicts(stateDir)) {
-    if (!item || !item.resolved || !item.picked || !item.picked.hash) continue;
-    map.set(`${item.kind}\u0000${item.key}`, item.picked.hash);
-  }
-  return map;
+function sameConflict(prev, current) {
+  return Boolean(prev && current) && isDeepStrictEqual(prev.versions, current.versions)
+    && isDeepStrictEqual(prev.conflicts, current.conflicts);
+}
+
+function mergeWithResolution(kind, key, objects, now, prev) {
+  const current = mergeGroup(kind, key, objects, { now });
+  // 裁决只适用于当时的版本和冲突集合（例如租约到期后争抢者会改变）。
+  if (!prev?.resolved || !prev.picked?.hash || !sameConflict(prev, current.conflict)) return current;
+  return mergeGroup(kind, key, objects, { now, preferred: prev.picked });
 }
 
 export function buildViews({
@@ -27,7 +31,6 @@ export function buildViews({
   kinds = null,
 } = {}) {
   const { objects, skipped } = readAllObjects(repoRoot, { kinds });
-  const resolutions = stateDir ? resolutionMap(stateDir) : new Map();
   const groups = new Map();
   for (const obj of objects) {
     const kindMap = groups.get(obj.kind) || new Map();
@@ -42,31 +45,24 @@ export function buildViews({
     const kindMap = groups.get(kind);
     for (const key of [...kindMap.keys()].sort()) {
       const list = kindMap.get(key);
-      const preferred = resolutions.get(`${kind}\u0000${key}`) || null;
-      const { view, conflict } = mergeGroup(kind, key, list, { now, preferred });
+      const prev = stateDir ? readConflict(stateDir, kind, key) : null;
+      const { view, conflict } = mergeWithResolution(kind, key, list, now, prev);
       stats.views += 1;
+      if (conflict) {
+        // 未解决的同一冲突重放时保留首次发现时间，避免无变化也反复写盘。
+        if (prev?.createdAt && !prev.resolved && sameConflict(prev, conflict)) conflict.createdAt = prev.createdAt;
+        stats.conflicts.push(conflict);
+      }
       if (write) {
         const res = writeView(repoRoot, kind, key, view);
         if (res.written) stats.written += 1;
         if (conflict && stateDir) {
-          const prev = readConflict(stateDir, kind, key);
-          if (!prev || !prev.resolved) {
-            const res2 = writeConflict(stateDir, kind, key, conflict);
-            if (res2.written) stats.conflictFiles += 1;
-          } else {
-            // 已裁决后再次分歧：覆盖为新冲突（未解决），保留上次 picked 作为历史。
-            const nextMeta = { ...conflict, resolved: false };
-            if (prev.picked) nextMeta.picked = prev.picked;
-            const res2 = writeConflict(stateDir, kind, key, nextMeta);
-            if (res2.written) stats.conflictFiles += 1;
-          }
-          stats.conflicts.push(conflict);
-        } else if (stateDir) {
-          const prev = readConflict(stateDir, kind, key);
-          if (prev && !prev.resolved) clearConflict(stateDir, kind, key);
+          // 再次分歧时保留上次 picked 作为历史，不再用它决定赢家。
+          const meta = prev?.picked ? { ...conflict, resolved: false, picked: prev.picked } : conflict;
+          if (writeConflict(stateDir, kind, key, meta).written) stats.conflictFiles += 1;
+        } else if (prev && !prev.resolved) {
+          clearConflict(stateDir, kind, key);
         }
-      } else if (conflict) {
-        stats.conflicts.push(conflict);
       }
     }
   }
@@ -104,20 +100,20 @@ export function resolveConflict({
   const existing = readConflict(stateDir, kind, key);
   const view = readView(repoRoot, kind, key);
   const hasConflict = Boolean(existing) || Boolean(view && Array.isArray(view.conflicts) && view.conflicts.length);
-  if (!hasConflict) return { ok: false, error: `没有冲突需要解决：${kind}/${key}` };
-  const chosen = pickEntry(entries, pick, deviceId);
+  const { conflict } = mergeGroup(kind, key, list, { now });
+  if (!hasConflict || !conflict) return { ok: false, error: `没有冲突需要解决：${kind}/${key}` };
+  // remote 可能匹配多台设备，先排除过期租约，再按 LWW 选取；显式选中的失效版本仍报错。
+  const lease = conflict.conflicts.find((item) => item.reason === 'lease-contention');
+  const candidates = pick === 'remote' && lease
+    ? entries.filter((entry) => lease.hashes.includes(entry.hash)) : entries;
+  const chosen = pickEntry(candidates, pick, deviceId);
   if (!chosen) return { ok: false, error: `--pick 无法匹配版本：${pick}` };
-  const { view: nextView } = mergeGroup(kind, key, list, { now, preferred: chosen.hash });
+  const { view: nextView } = mergeGroup(kind, key, list, { now, preferred: chosen });
+  if (!nextView.resolved) return { ok: false, error: `--pick 版本已失效：${pick}` };
   const resolvedAt = new Date(now).toISOString();
   const meta = {
-    ...(existing || {
-      schema: CONFLICT_SCHEMA,
-      kind,
-      key,
-      strategy: nextView.strategy,
-      createdAt: resolvedAt,
-      conflicts: view?.conflicts || [],
-    }),
+    ...conflict,
+    createdAt: existing?.createdAt && sameConflict(existing, conflict) ? existing.createdAt : conflict.createdAt,
     resolved: true,
     picked: { hash: chosen.hash, deviceId: chosen.deviceId, at: chosen.at },
     resolvedAt,

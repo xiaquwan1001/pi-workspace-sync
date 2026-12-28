@@ -11,7 +11,8 @@ import {
 } from '../../protocol/index.mjs';
 import { assertSafeDeviceId, fileExists, readJson, writeTextAtomic } from '../util.mjs';
 
-const TMP_MARKER = '.tmp-';
+// 文件名按 encodeURIComponent 编码后全为 ASCII；为 .json 后缀预留空间。
+const MAX_FILENAME_BYTES = 255;
 
 export function fileKeyOf(key) {
   const raw = String(key ?? '');
@@ -22,7 +23,9 @@ export function fileKeyOf(key) {
   if (!encoded || encoded === '.' || encoded === '..' || encoded.includes('/')) {
     throw new Error(`object key 无法编码为单路径分量：${raw}`);
   }
-  return `${encoded}.json`;
+  const name = `${encoded}.json`;
+  if (name.length > MAX_FILENAME_BYTES) throw new Error(`编码后文件名过长：${name.length} > ${MAX_FILENAME_BYTES} bytes`);
+  return name;
 }
 
 export function objectDir(repoRoot, kind, deviceId) {
@@ -111,7 +114,7 @@ function listObjectFiles(repoRoot) {
       return;
     }
     for (const ent of entries) {
-      if (ent.name.includes(TMP_MARKER)) continue;
+      // 原子写残片不以 .json 结尾；合法设备名和对象键可以包含 .tmp-。
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) {
         if (depth < 2) walk(full, depth + 1);
@@ -151,7 +154,8 @@ export function readAllObjects(repoRoot, { kinds = null } = {}) {
       continue;
     }
     const check = validateObject(parsed);
-    if (!check.ok || !Object.prototype.hasOwnProperty.call(KINDS, parsed.kind)) {
+    // 目录用于 --kind 预筛；信封不匹配时不能按另一个 kind 派生视图。
+    if (!check.ok || parsed.kind !== kind || !Object.prototype.hasOwnProperty.call(KINDS, parsed.kind)) {
       const isOldSchema = parsed && typeof parsed === 'object'
         && typeof parsed.schema === 'string' && parsed.schema !== OBJECT_SCHEMA;
       if (isOldSchema) {
@@ -161,6 +165,12 @@ export function readAllObjects(repoRoot, { kinds = null } = {}) {
         skipped.invalid += 1;
         skipped.files.push(`${rel}: invalid-object`);
       }
+      continue;
+    }
+    // 外部导入的对象即使通过信封校验，也可能无法派生合法的视图文件名。
+    try { fileKeyOf(parsed.key); } catch {
+      skipped.invalid += 1;
+      skipped.files.push(`${rel}: invalid-file-key`);
       continue;
     }
     objects.push(parsed);
@@ -258,7 +268,6 @@ export function listConflicts(stateDir) {
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const ent of entries) {
-      if (ent.name.includes(TMP_MARKER)) continue;
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) {
         if (depth < 1) walk(full, depth + 1);

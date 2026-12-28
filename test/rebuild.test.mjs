@@ -6,7 +6,8 @@ import path from 'node:path';
 import { makeEnvelope } from '../src/protocol/index.mjs';
 import { acquireLock } from '../src/core/locks.mjs';
 import { runRebuild } from '../src/core/commands/rebuild.mjs';
-import { writeObjects } from '../src/core/sync/store.mjs';
+import { buildViews, readView, resolveConflict } from '../src/core/sync/views.mjs';
+import { readConflict, writeObjects } from '../src/core/sync/store.mjs';
 
 function tmpRoot(prefix) {
   return fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), `pws-rebuild-${prefix}-`));
@@ -62,7 +63,7 @@ test('rebuild：从 objects/ 重算全部 views 与冲突清单（可丢弃重�
     assert.equal(again.rc, 0);
     assert.equal(again.json.views, 1);
     assert.equal(again.json.written, 0);
-    assert.ok(again.json.conflict_files <= 1);
+    assert.equal(again.json.conflict_files, 0);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -96,6 +97,139 @@ test('rebuild --kind 只重建指定 kind；--dry-run 不写 views', async () =>
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('rebuild --kind 不应让目录与信封 kind 不符的对象写出其他类型的视图', (t) => {
+  const repoRoot = tmpRoot('kind-mismatch');
+  t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+  const at = '2026-01-01T00:00:00Z';
+  const key = 'k.tmp-1';
+  const misplaced = makeObj('auto.session', 'dev', key, { sessionId: key }, at);
+  const { paths } = writeObjects(repoRoot, 'dev', [makeObj('auto.next', 'dev', key, { next: 'ok' }, at)]);
+  fs.writeFileSync(path.join(repoRoot, paths[0]), JSON.stringify(misplaced));
+  const stats = buildViews({ repoRoot, kinds: ['auto.next'] });
+  assert.equal(stats.skipped.invalid, 1);
+  assert.equal(stats.views, 0);
+  assert.equal(readView(repoRoot, 'auto.session', key), null);
+});
+
+test('rebuild：只对裁决时的版本集复用 picked，未选设备更新也要重开冲突', (t) => {
+  const root = tmpRoot('resolution');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repoRoot = path.join(root, 'repo');
+  const stateDir = path.join(root, 'state');
+  const ctx = { repoRoot, stateDir };
+  const kind = 'auto.next';
+  const key = 'k1';
+  const a = makeObj(kind, 'dev-a', key, { next: 'a' }, '2026-01-01T00:00:00Z');
+  const b = makeObj(kind, 'dev-b', key, { next: 'b' }, '2026-01-02T00:00:00Z');
+  writeObjects(repoRoot, 'dev-a', [a]);
+  writeObjects(repoRoot, 'dev-b', [b]);
+  assert.equal(buildViews(ctx).conflicts.length, 1);
+  const resolve = () => resolveConflict({ ...ctx, kind, key, deviceId: 'dev-a', pick: 'local' });
+  assert.equal(resolve().ok, true);
+  assert.equal(buildViews(ctx).conflicts.length, 0);
+  assert.equal(readView(repoRoot, kind, key).winner.hash, a.hash);
+
+  const b2 = makeObj(kind, 'dev-b', key, { next: 'b2' }, '2026-01-03T00:00:00Z');
+  writeObjects(repoRoot, 'dev-b', [b2]);
+  assert.equal(buildViews({ ...ctx, write: false }).conflicts.length, 1, '预览也应报告新分歧');
+  assert.equal(readConflict(stateDir, kind, key).resolved, true, '预览不改裁决');
+  assert.equal(buildViews(ctx).conflicts.length, 1);
+  const view = readView(repoRoot, kind, key);
+  assert.equal(view.winner.hash, b2.hash);
+  assert.equal(view.conflicts[0].reason, 'lww');
+  const meta = readConflict(stateDir, kind, key);
+  assert.equal(meta.resolved, false);
+  assert.equal(meta.picked.hash, a.hash);
+  assert.deepEqual(meta.versions, view.versions);
+  assert.equal(buildViews(ctx).conflicts.length, 1, '重放时历史 picked 不得再次压制冲突');
+  assert.equal(readConflict(stateDir, kind, key).picked.hash, a.hash);
+
+  // 只剩数据仓里的冲突视图时，也能裁决并稳定重建。
+  fs.rmSync(path.join(stateDir, 'conflicts'), { recursive: true });
+  assert.equal(resolve().ok, true);
+  assert.deepEqual(readConflict(stateDir, kind, key).versions, view.versions);
+  assert.equal(buildViews(ctx).conflicts.length, 0);
+  assert.equal(readView(repoRoot, kind, key).winner.hash, a.hash);
+});
+
+test('rebuild：旧的 CAS 裁决不能挡住未选设备合法的下一版', (t) => {
+  const root = tmpRoot('cas-resolution');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repoRoot = path.join(root, 'repo');
+  const stateDir = path.join(root, 'state');
+  const ctx = { repoRoot, stateDir };
+  const kind = 'taskboard.task';
+  const key = 't1';
+  const task = (device, version) => makeObj(kind, device, key,
+    { id: key, version, title: device, state: 'running' }, '2026-01-01T00:00:00Z');
+  writeObjects(repoRoot, 'dev-a', [task('dev-a', 2)]);
+  writeObjects(repoRoot, 'dev-b', [task('dev-b', 2)]);
+  assert.equal(buildViews(ctx).conflicts.length, 1);
+  assert.equal(resolveConflict({ ...ctx, kind, key, deviceId: 'dev-a', pick: 'local' }).ok, true);
+  writeObjects(repoRoot, 'dev-b', [task('dev-b', 3)]);
+  assert.equal(buildViews(ctx).conflicts.length, 0);
+  const view = readView(repoRoot, kind, key);
+  assert.equal(view.winner.version, 3);
+  assert.equal(view.winner.deviceId, 'dev-b');
+});
+
+test('租约裁决不能复活过期声明：尚有两台持有时重新告警，剩一台时自动收敛', (t) => {
+  const root = tmpRoot('lease-resolution');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repoRoot = path.join(root, 'repo');
+  const stateDir = path.join(root, 'state');
+  const kind = 'taskboard.lease';
+  const key = 'task';
+  const ctx = { repoRoot, stateDir, now: 1000 };
+  for (const [device, expires] of [['a', 2000], ['b', 3000], ['c', 4000]]) {
+    const lease = makeObj(kind, device, key, {
+      task_id: key, owner: device, expires_at: new Date(expires).toISOString(),
+    }, new Date(0).toISOString());
+    writeObjects(repoRoot, device, [lease]);
+  }
+  const pickLocal = () => resolveConflict({ ...ctx, kind, key, deviceId: 'a', pick: 'local' });
+  assert.equal(buildViews(ctx).conflicts.length, 1);
+  assert.equal(pickLocal().view.value.owner, 'a');
+  ctx.now = 2000;
+  assert.equal(buildViews(ctx).conflicts.length, 1, '过期时必须重新暴露仍在争抢的 b/c');
+  assert.equal(readView(repoRoot, kind, key).winner, null);
+  assert.equal(pickLocal().ok, false, '不能手动选择过期的 a');
+  assert.equal(readConflict(stateDir, kind, key).resolved, false);
+  ctx.now = 3000;
+  assert.equal(pickLocal().ok, false, '过期使冲突消失时，不能用旧冲突记录继续裁决');
+  assert.equal(buildViews(ctx).conflicts.length, 0);
+  assert.equal(readView(repoRoot, kind, key).winner.deviceId, 'c');
+  ctx.now = 4000;
+  buildViews(ctx);
+  assert.equal(readView(repoRoot, kind, key).winner, null);
+});
+
+test('租约 --pick remote 只在仍有效的远端声明中选最新版本', (t) => {
+  const root = tmpRoot('lease-remote');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const ctx = { repoRoot: path.join(root, 'repo'), stateDir: path.join(root, 'state'), now: 3000 };
+  const kind = 'taskboard.lease';
+  const key = 'task';
+  for (const [deviceId, claimed, expires] of [['a', 0, 4000], ['b', 500, 5000], ['c', 1000, 2000], ['d', 100, 6000]]) {
+    const expiresAt = new Date(expires).toISOString();
+    const lease = makeObj(kind, deviceId, key, {
+      task_id: key, owner: deviceId, expires_at: expiresAt,
+      declarations: [{ deviceId, owner: deviceId, expiresAt }],
+    }, new Date(claimed).toISOString());
+    writeObjects(ctx.repoRoot, deviceId, [lease]);
+  }
+  const [conflict] = buildViews(ctx).conflicts;
+  assert.deepEqual(conflict.conflicts[0].devices, ['a', 'b', 'd']);
+  const expired = conflict.versions.find((version) => version.deviceId === 'c');
+  assert.equal(resolveConflict({ ...ctx, kind, key, deviceId: 'a', pick: expired.hash }).ok, false);
+  assert.equal(readView(ctx.repoRoot, kind, key).winner, null, '显式指定过期版本不能自动改选其他设备');
+  const result = resolveConflict({ ...ctx, kind, key, deviceId: 'a', pick: 'remote' });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.picked.deviceId, 'b');
+  assert.equal(buildViews(ctx).conflicts.length, 0);
+  assert.equal(readView(ctx.repoRoot, kind, key).value.owner, 'b');
 });
 
 test('rebuild 被并发锁占用时跳过（rc=0）', async () => {
