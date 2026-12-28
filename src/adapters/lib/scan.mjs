@@ -3,10 +3,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { textOfContent } from 'pi-session-jsonl';
 import { OBJECT_SCHEMA } from '../../protocol/index.mjs';
 import { isDeniedPath, pathInsideRoot, redact } from './redact.mjs';
 
 export const SCHEMA = OBJECT_SCHEMA;
+export { textOfContent };
 
 export const DEFAULT_LIMITS = Object.freeze({
   autoNextFileBytes: 64 * 1024,
@@ -104,19 +106,6 @@ export function mdCell(text, limit = 120) {
   let v = String(text ?? '').replace(/\s+/g, ' ').trim();
   if (v.length > cap) v = v.slice(0, cap);
   return v.replace(/\|/g, '\\|');
-}
-
-export function textOfContent(content) {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    const out = [];
-    for (const part of content) {
-      if (part && typeof part === 'object' && part.type === 'text') out.push(String(part.text ?? ''));
-      else if (typeof part === 'string') out.push(part);
-    }
-    return out.join('\n');
-  }
-  return '';
 }
 
 export function canonicalStringify(value) {

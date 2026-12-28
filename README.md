@@ -42,7 +42,8 @@ node bin/pws.mjs selftest
 node scripts/check-hardcode.mjs
 ```
 
-本仓不保留 `package-lock.json`，无任何第三方 npm 依赖。
+本仓不保留 `package-lock.json`；唯一 npm 依赖是同生态零依赖库 `pi-session-jsonl`（`>=0.1.0`），
+本地验证可把 sibling checkout 软链到 `node_modules/pi-session-jsonl`（`node_modules/` 已在 `.gitignore`）。
 
 ## 历史与归档
 
