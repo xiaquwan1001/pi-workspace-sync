@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { EXIT, KINDS, validateObject } from '../../protocol/index.mjs';
 import { assertSafeDeviceId, git, isDir, readJson } from '../util.mjs';
-import { journal, withLock } from '../locks.mjs';
+import { DATA_REPO_WRITE_LOCK, journal, withLock } from '../locks.mjs';
 import { emptyObjects } from '../publish.mjs';
 import {
   objectPath,
@@ -294,7 +294,7 @@ export async function syncEngine({
   const nowMs = now instanceof Date ? now.getTime() : Date.now();
   const nowIso = new Date(nowMs).toISOString();
 
-  return withLock(stateDir, 'sync', 'sync', async () => {
+  return withLock(stateDir, DATA_REPO_WRITE_LOCK, 'sync', async () => {
     const gitRepo = isGitRepo(repoRoot);
     const remotes = gitRepo ? remoteNameList(repoRoot) : [];
     const hasRemote = remotes.includes(remote);
@@ -379,6 +379,7 @@ export async function syncEngine({
         stateDir,
         now: nowMs,
         write: !dryRun,
+        lockHeld: true,
       });
       out.views = vstats.views;
       out.views_written = vstats.written;

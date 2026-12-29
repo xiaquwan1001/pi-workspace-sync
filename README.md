@@ -38,6 +38,8 @@ pws selftest                              # 本地夹具自检（无网络）
 
 `pws resolve --pick local` 或 `--pick remote` 只裁决当前版本和冲突集合。设备提交新版本或租约到期后，重建会重新判断冲突；不能选取已过期的租约。
 
+同一数据仓的所有写者须共用一个状态目录（`stateDir`）。`sync`、`rebuild`、`resolve` 及数据仓拉取和发布共用其中的 `sync.lock`；不同状态目录之间不互斥，升级时不要并行运行旧版。锁忙时 `resolve` 跳过且返回 0，不能仅凭退出码确认裁决已落盘；用 `resolve --list` 复核后重试。`status --pull` 此时只展示本地副本，JSON 标记 `pull.skipped` 和 `reason: "busy"`。
+
 ## 验证
 
 ```bash

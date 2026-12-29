@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULTS } from '../../protocol/index.mjs';
 import { pullData } from '../publish.mjs';
+import { LockBusyError } from '../locks.mjs';
 import { listStateConflicts } from '../sync/views.mjs';
 import { expandTilde, fileExists, isDir, isoNow, readJson } from '../util.mjs';
 
@@ -97,9 +98,19 @@ export async function runStatus({ cfgCtx, args = {}, say = console.log, warn = c
   };
 
   if (args.pull) {
-    const pulled = pullData(cfgCtx);
-    out.pull = pulled;
-    if (pulled.rc !== 0) warn(`pull 失败（继续用本地副本）：${String(pulled.detail || '').slice(0, 200)}`);
+    try {
+      const pulled = pullData(cfgCtx);
+      out.pull = pulled;
+      if (pulled.rc !== 0) warn(`pull 失败（继续用本地副本）：${String(pulled.detail || '').slice(0, 200)}`);
+    } catch (err) {
+      if (err instanceof LockBusyError || err?.name === 'LockBusyError') {
+        // 另一写者持有数据仓写锁：只读状态继续输出，不抢锁也不写回宿主。
+        out.pull = { rc: 0, skipped: true, reason: 'busy', detail: String(err.message || err) };
+        warn(String(err.message || err));
+      } else {
+        throw err;
+      }
+    }
   }
 
   const objects = scanObjects(repoRoot);

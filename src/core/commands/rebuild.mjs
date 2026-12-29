@@ -1,6 +1,6 @@
 // rebuild 命令：从 objects/ 重新计算全部 views/ 与冲突清单（可丢弃重建；--kind 限定）。
 import { EXIT } from '../../protocol/index.mjs';
-import { LockBusyError, withLock } from '../locks.mjs';
+import { DATA_REPO_WRITE_LOCK, LockBusyError, withLock } from '../locks.mjs';
 import { buildViews } from '../sync/views.mjs';
 
 function listOf(value) {
@@ -21,12 +21,13 @@ export async function runRebuild({
   const kinds = listOf(args.kind ?? args.kinds);
   const dryRun = Boolean(args.dryRun);
   try {
-    return withLock(stateDir, 'rebuild', 'rebuild', () => {
+    return withLock(stateDir, DATA_REPO_WRITE_LOCK, 'rebuild', () => {
       const stats = buildViews({
         repoRoot,
         stateDir,
         kinds: kinds.length ? kinds : null,
         write: !dryRun,
+        lockHeld: true,
       });
       const payload = {
         ok: true,

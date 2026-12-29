@@ -10,6 +10,7 @@ import {
   writeView,
 } from './store.mjs';
 import { compareLww, mergeGroup, normalizeEntry } from './merge.mjs';
+import { DATA_REPO_WRITE_LOCK, withLock } from '../locks.mjs';
 
 function sameConflict(prev, current) {
   return Boolean(prev && current) && isDeepStrictEqual(prev.versions, current.versions)
@@ -23,7 +24,17 @@ function mergeWithResolution(kind, key, objects, now, prev) {
   return mergeGroup(kind, key, objects, { now, preferred: prev.picked });
 }
 
-export function buildViews({
+export function buildViews(opts = {}) {
+  const { stateDir, write = true, lockHeld = false } = opts;
+  // 写 views/冲突的调用方若未持数据仓写锁，就在此串行化；sync/rebuild 已在
+  // 外层持锁时传 lockHeld，避免同进程二次加锁。
+  if (write && stateDir && !lockHeld) {
+    return withLock(stateDir, DATA_REPO_WRITE_LOCK, 'rebuild', () => buildViewsLocked(opts));
+  }
+  return buildViewsLocked(opts);
+}
+
+function buildViewsLocked({
   repoRoot,
   stateDir,
   now = Date.now(),
@@ -84,7 +95,13 @@ function pickEntry(entries, pick, deviceId) {
   return null;
 }
 
-export function resolveConflict({
+export function resolveConflict(opts = {}) {
+  const { stateDir } = opts;
+  if (!stateDir) return resolveConflictLocked(opts);
+  return withLock(stateDir, DATA_REPO_WRITE_LOCK, 'resolve', () => resolveConflictLocked(opts));
+}
+
+function resolveConflictLocked({
   repoRoot,
   stateDir,
   kind,

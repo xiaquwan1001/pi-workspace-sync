@@ -1,5 +1,6 @@
 // resolve 命令：--list 列 state/conflicts；--kind/--key/--pick 选胜者重算 view 并标记冲突已解决。
 import { EXIT } from '../../protocol/index.mjs';
+import { LockBusyError } from '../locks.mjs';
 import { listStateConflicts, resolveConflict } from '../sync/views.mjs';
 
 function formatVersion(v) {
@@ -38,14 +39,23 @@ export async function runResolve({
     warn('用法：resolve --list | --kind <k> --key <k> --pick <hash|local|remote> [--json]');
     return EXIT.USAGE;
   }
-  const res = resolveConflict({
-    repoRoot: cfgCtx.paths.syncDataDir || cfgCtx.paths.dataDir,
-    stateDir,
-    kind,
-    key,
-    pick: String(pick),
-    deviceId: cfgCtx.deviceId,
-  });
+  let res;
+  try {
+    res = resolveConflict({
+      repoRoot: cfgCtx.paths.syncDataDir || cfgCtx.paths.dataDir,
+      stateDir,
+      kind,
+      key,
+      pick: String(pick),
+      deviceId: cfgCtx.deviceId,
+    });
+  } catch (err) {
+    if (err instanceof LockBusyError || err?.name === 'LockBusyError') {
+      if (!quiet) warn(String(err.message || err));
+      return EXIT.OK;
+    }
+    throw err;
+  }
   if (!res.ok) {
     if (args.json) say(JSON.stringify({ ok: false, error: res.error }, null, 1));
     else warn(`resolve 失败：${res.error}`);

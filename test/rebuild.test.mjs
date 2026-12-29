@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { makeEnvelope } from '../src/protocol/index.mjs';
-import { acquireLock } from '../src/core/locks.mjs';
+import { acquireLock, DATA_REPO_WRITE_LOCK } from '../src/core/locks.mjs';
 import { runRebuild } from '../src/core/commands/rebuild.mjs';
 import { buildViews, readView, resolveConflict } from '../src/core/sync/views.mjs';
 import { readConflict, writeObjects } from '../src/core/sync/store.mjs';
@@ -238,7 +238,7 @@ test('rebuild 被并发锁占用时跳过（rc=0）', async () => {
     const repo = path.join(root, 'repo');
     const state = path.join(root, 'state');
     fs.mkdirSync(repo, { recursive: true });
-    const release = acquireLock(state, 'rebuild', 'test-holder');
+    const release = acquireLock(state, DATA_REPO_WRITE_LOCK, 'test-holder');
     try {
       let line = '';
       const rc = await runRebuild({

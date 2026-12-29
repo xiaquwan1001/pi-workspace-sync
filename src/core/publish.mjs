@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { git, isDir } from './util.mjs';
 import { currentBranch, pushRef } from './gitops.mjs';
-import { withLock } from './locks.mjs';
+import { DATA_REPO_WRITE_LOCK, withLock } from './locks.mjs';
 
 export function emptyObjects(root) {
   const objdir = path.join(root, '.git', 'objects');
@@ -107,13 +107,13 @@ function publishLocked(cfgCtx, message, { dry = false } = {}) {
 }
 
 export function publishData(cfgCtx, message, opts = {}) {
-  return withLock(cfgCtx.paths.stateDir, 'pws-git', 'publish', () => publishLocked(cfgCtx, message, opts));
+  return withLock(cfgCtx.paths.stateDir, DATA_REPO_WRITE_LOCK, 'publish', () => publishLocked(cfgCtx, message, opts));
 }
 
 export function pullData(cfgCtx, { timeout = 90000 } = {}) {
   const root = dataRepoRoot(cfgCtx);
   if (!isDir(path.join(root, '.git'))) return { rc: 0, skipped: true };
-  return withLock(cfgCtx.paths.stateDir, 'pws-git', 'pullself', () => {
+  return withLock(cfgCtx.paths.stateDir, DATA_REPO_WRITE_LOCK, 'pullself', () => {
     const r = git(root, ['pull', '--ff-only', '--quiet'], { timeout: Number(timeout) * 1000 });
     return { rc: r.rc, detail: `${r.err || r.out}`.trim().slice(0, 300) };
   });

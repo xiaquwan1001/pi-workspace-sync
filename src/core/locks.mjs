@@ -2,6 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isoNow, isSafeId, pidAlive } from './util.mjs';
 
+// 同一数据仓的所有写者（sync/rebuild/resolve/publish/pullself）共用这一把锁，
+// 避免不同名字的锁互相穿透。状态目录按设备/用户隔离，锁文件不进数据仓。
+export const DATA_REPO_WRITE_LOCK = 'sync';
+
 export class LockBusyError extends Error {
   constructor(name, lockPath, holder) {
     const who = holder && holder.pid ? `pid=${holder.pid}` : '未知进程';
