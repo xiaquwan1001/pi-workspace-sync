@@ -2,6 +2,10 @@
 
 版本号与 `package.json` 同步；发布点对应 git tag `v<version>`。四包时代（`pi-workspace-sync-*@0.3.x`）的迁移说明见 `docs/` 与本仓历史提交。
 
+## 0.5.0 — 2026-12-30
+
+- **破坏性**：移除 `src/core/util.mjs` 中无调用方的死代码 `clip` / `mdCell` / `textOfContent`；`core.util` 命名空间导出随之变窄。在用版本为 `src/adapters/lib/scan.mjs` 的 `clipText` / `mdCell` 与 `pi-session-jsonl#textOfContent`，语义保持不变。
+
 ## 0.4.3 — 2026-12-29
 
 - 同一状态目录内统一数据仓写锁，避免旧快照重建覆盖人工裁决；同步、重建、裁决、拉取与发布共用该锁。

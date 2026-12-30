@@ -124,30 +124,6 @@ export function assertSafeDeviceId(value) {
   return assertSafeId(value, 'device.id');
 }
 
-export function clip(text, limit = 320) {
-  const v = String(text ?? '').replace(/\s+/g, ' ').trim();
-  return v.length > limit ? v.slice(0, limit - 1) + '…' : v;
-}
-
-export function mdCell(text, limit = 120) {
-  let v = String(text ?? '').replace(/\s+/g, ' ').trim();
-  if (v.length > limit) v = v.slice(0, limit);
-  return v.replace(/\|/g, '\\|');
-}
-
-export function textOfContent(content) {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    const out = [];
-    for (const part of content) {
-      if (part && typeof part === 'object' && part.type === 'text') out.push(String(part.text ?? ''));
-      else if (typeof part === 'string') out.push(part);
-    }
-    return out.join('\n');
-  }
-  return '';
-}
-
 export function pidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
