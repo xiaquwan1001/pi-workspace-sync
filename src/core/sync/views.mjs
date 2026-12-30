@@ -1,4 +1,4 @@
-// views 派生与冲突元数据：从全部设备 objects 重建，确定性可重放；冲突双留 + winner + conflicts 数组。
+// views 派生与冲突元数据：从全部设备 objects 重建，确定性可重放；视图写本机 stateDir/views（不进数据仓 git 合并面），冲突双留 + winner + conflicts 数组。
 import { isDeepStrictEqual } from 'node:util';
 import {
   clearConflict,
@@ -65,7 +65,7 @@ function buildViewsLocked({
         stats.conflicts.push(conflict);
       }
       if (write) {
-        const res = writeView(repoRoot, kind, key, view);
+        const res = writeView(repoRoot, kind, key, view, { stateDir });
         if (res.written) stats.written += 1;
         if (conflict && stateDir) {
           // 再次分歧时保留上次 picked 作为历史，不再用它决定赢家。
@@ -115,7 +115,7 @@ function resolveConflictLocked({
   if (!list.length) return { ok: false, error: `未找到对象：${kind}/${key}` };
   const entries = list.map(normalizeEntry);
   const existing = readConflict(stateDir, kind, key);
-  const view = readView(repoRoot, kind, key);
+  const view = readView(repoRoot, kind, key, { stateDir });
   const hasConflict = Boolean(existing) || Boolean(view && Array.isArray(view.conflicts) && view.conflicts.length);
   const { conflict } = mergeGroup(kind, key, list, { now });
   if (!hasConflict || !conflict) return { ok: false, error: `没有冲突需要解决：${kind}/${key}` };
@@ -136,7 +136,7 @@ function resolveConflictLocked({
     resolvedAt,
   };
   writeConflict(stateDir, kind, key, meta);
-  const res = writeView(repoRoot, kind, key, nextView);
+  const res = writeView(repoRoot, kind, key, nextView, { stateDir });
   return {
     ok: true,
     kind,

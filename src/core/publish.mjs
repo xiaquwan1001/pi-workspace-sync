@@ -26,10 +26,10 @@ function dataRepoRoot(cfgCtx) {
   return cfgCtx.paths.syncDataDir || cfgCtx.paths.dataDir;
 }
 
-// 对象同步数据仓只跟踪 objects/ views/ sync/ 三块；其余路径不动。
+// 对象同步数据仓只跟踪权威输入 objects/ 与水位 sync/；派生 views 只在本机 stateDir，不进提交/合并面。
 export function ownSyncPaths(dataDir) {
   const specs = [];
-  for (const d of ['objects', 'views', 'sync']) {
+  for (const d of ['objects', 'sync']) {
     if (isDir(path.join(dataDir, d))) specs.push(d);
   }
   return specs;

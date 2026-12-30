@@ -150,7 +150,7 @@ test('屏障：旧快照 rebuild 与人工 resolve 交错时，最新人工选�
     assert.equal(retry.json?.ok, true, `retry resolve failed: ${retry.warn}`);
   }
 
-  const view = readView(repo, 'auto.next', 'k1');
+  const view = readView(repo, 'auto.next', 'k1', { stateDir: state });
   const meta = readConflict(state, 'auto.next', 'k1');
   assert.equal(view.winner.hash, objA.hash, '人工 resolve 的最新选择被 rebuild 旧快照覆盖');
   assert.equal(meta.resolved, true, '人工 resolve 的 resolved 标记被旧快照覆盖');
@@ -158,7 +158,7 @@ test('屏障：旧快照 rebuild 与人工 resolve 交错时，最新人工选�
 
   // 之后再跑一次普通 rebuild，裁决仍保留。
   await capture((say) => runRebuild({ cfgCtx, args: { json: true }, say }));
-  assert.equal(readView(repo, 'auto.next', 'k1').winner.hash, objA.hash);
+  assert.equal(readView(repo, 'auto.next', 'k1', { stateDir: state }).winner.hash, objA.hash);
   assert.equal(readConflict(state, 'auto.next', 'k1').resolved, true);
 });
 
@@ -171,7 +171,7 @@ test('同一数据仓写锁互斥：sync/rebuild/resolve 共用锁名，持锁�
     config: { sync: {} },
     paths: { syncDataDir: repo, dataDir: repo, stateDir: state },
   };
-  const viewBefore = fs.readFileSync(path.join(repo, 'views', 'auto.next', 'k1.json'), 'utf8');
+  const viewBefore = fs.readFileSync(path.join(state, 'views', 'auto.next', 'k1.json'), 'utf8');
   const metaBefore = fs.readFileSync(path.join(state, 'conflicts', 'auto.next', 'k1.json'), 'utf8');
 
   // pull/publish 也写同一数据仓；建出 .git 占位以越过 isGitRepo 早退，验证其取同一把锁。
@@ -209,7 +209,7 @@ test('同一数据仓写锁互斥：sync/rebuild/resolve 共用锁名，持锁�
     assert.equal(sy.ok, false, '持锁时 sync 必须被拒绝');
     assert.equal(sy.err?.name, 'LockBusyError');
 
-    assert.equal(fs.readFileSync(path.join(repo, 'views', 'auto.next', 'k1.json'), 'utf8'), viewBefore);
+    assert.equal(fs.readFileSync(path.join(state, 'views', 'auto.next', 'k1.json'), 'utf8'), viewBefore);
     assert.equal(fs.readFileSync(path.join(state, 'conflicts', 'auto.next', 'k1.json'), 'utf8'), metaBefore);
     assert.equal(readConflict(state, 'auto.next', 'k1').resolved, undefined);
   } finally {
@@ -227,7 +227,7 @@ test('同一数据仓写锁互斥：sync/rebuild/resolve 共用锁名，持锁�
   const rb2 = await capture((say) => runRebuild({ cfgCtx, args: { json: true }, say }));
   assert.equal(rb2.rc, 0);
   assert.equal(rb2.json?.ok, true);
-  assert.equal(readView(repo, 'auto.next', 'k1').winner.hash, objB.hash);
+  assert.equal(readView(repo, 'auto.next', 'k1', { stateDir: state }).winner.hash, objB.hash);
 });
 
 test('读侧与只读边界：pull/resolve/rebuild 不写回宿主；import 仍拒绝写回', async (t) => {

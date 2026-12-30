@@ -6,6 +6,7 @@ import { DEFAULTS } from '../../protocol/index.mjs';
 import { pullData } from '../publish.mjs';
 import { LockBusyError } from '../locks.mjs';
 import { listStateConflicts } from '../sync/views.mjs';
+import { viewsDirFor } from '../sync/store.mjs';
 import { expandTilde, fileExists, isDir, isoNow, readJson } from '../util.mjs';
 
 function dirEntries(dir) {
@@ -125,6 +126,7 @@ export async function runStatus({ cfgCtx, args = {}, say = console.log, warn = c
     updated_at: ownManifestRaw?.updatedAt || null,
   };
   const conflicts = listStateConflicts(cfgCtx.paths.stateDir);
+  const viewsDir = viewsDirFor(repoRoot, cfgCtx.paths.stateDir);
   const deviceIds = [...new Set([...objects.devices, ...Object.keys(manifests.by_device)])].sort();
   const devices = deviceIds.map((id) => ({
     device_id: id,
@@ -136,7 +138,8 @@ export async function runStatus({ cfgCtx, args = {}, say = console.log, warn = c
   out.objects = objects;
   out.manifests = manifests;
   out.devices = devices;
-  out.views = { count: countJsonFiles(path.join(repoRoot, 'views')), conflicts: conflicts.length };
+  out.views_dir = viewsDir;
+  out.views = { dir: viewsDir, count: countJsonFiles(viewsDir), conflicts: conflicts.length };
   out.conflicts = conflicts;
   out.legacy = legacyReadout(cfgCtx);
   out.adapters = {

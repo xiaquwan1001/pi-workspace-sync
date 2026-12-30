@@ -211,11 +211,12 @@ export async function runSelftest({ say = console.log, args = {} } = {}) {
       const dup = writeObjects(repo, 'dev-b', [newObj]);
       assert(dup.written === 0 && dup.unchanged === 1, 'same key+hash must be idempotent');
       const stats = buildViews({ repoRoot: repo, stateDir: state, now: 0 });
-      const view = JSON.parse(fs.readFileSync(path.join(repo, 'views', 'auto.next', 'k-lww.json'), 'utf8'));
+      const view = JSON.parse(fs.readFileSync(path.join(state, 'views', 'auto.next', 'k-lww.json'), 'utf8'));
       assert(view.winner.deviceId === 'dev-b' && view.value.next === 'newer', 'LWW winner should be newer');
       assert(view.versions.length === 2, 'both versions must be traceable');
       assert(view.conflicts.length === 1 && stats.conflicts.length === 1, 'LWW cross-device must record conflict');
       assert(fs.existsSync(path.join(state, 'conflicts', 'auto.next', 'k-lww.json')), 'conflict metadata in state');
+      assert(fs.existsSync(path.join(state, 'views', 'auto.next', 'k-lww.json')), 'views materialized in state');
       assert(fs.existsSync(path.join(repo, 'objects', 'auto.next', 'dev-a', 'k-lww.json'))
         && fs.existsSync(path.join(repo, 'objects', 'auto.next', 'dev-b', 'k-lww.json')), 'both object versions kept');
       // 0 字节 / 截断 object / 旧 schema object 剔除
@@ -276,7 +277,8 @@ export async function runSelftest({ say = console.log, args = {} } = {}) {
       assert(rc === 0 && payload.ok === true, 'rebuild rc=0');
       assert(payload.views === 1 && payload.written === 1, `views=${payload.views} written=${payload.written}`);
       assert(payload.conflicts === 1 && fs.existsSync(path.join(state, 'conflicts', 'auto.next', 'rb-1.json')));
-      assert(fs.existsSync(path.join(repo, 'views', 'auto.next', 'rb-1.json')));
+      assert(fs.existsSync(path.join(state, 'views', 'auto.next', 'rb-1.json')));
+      assert(!fs.existsSync(path.join(repo, 'views')), 'views must not be written into data repo');
     }, results);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

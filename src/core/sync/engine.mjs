@@ -11,6 +11,7 @@ import {
   pruneEmptyObjects,
   readDeviceObjects,
   readEpoch,
+  viewsDirFor,
   writeEpoch,
   writeObjects,
 } from './store.mjs';
@@ -210,10 +211,15 @@ function abortRebase(repoRoot) {
 function pullFromRemote(repoRoot, remote, branch) {
   const ff = git(repoRoot, ['pull', '--ff-only', '--quiet', remote, branch], { timeout: 120000 });
   if (ff.rc === 0) return { rc: 0, strategy: 'ff-only' };
+  const ffText = `${ff.err || ''}${ff.out || ''}`;
+  // 远端尚无该分支（首次发布）不算失败：后续 push 会创建分支。
+  if (/couldn't find remote ref/i.test(ffText)) return { rc: 0, skipped: true, reason: 'remote-ref-missing' };
   const rb = git(repoRoot, ['pull', '--rebase', '--autostash', '--quiet', remote, branch], { timeout: 180000 });
   if (rb.rc === 0) return { rc: 0, strategy: 'rebase' };
+  const rbText = `${rb.err || ''}${rb.out || ''}`;
   abortRebase(repoRoot);
-  return { rc: rb.rc || ff.rc || 1, strategy: 'failed', detail: `${rb.err || rb.out || ff.err || ff.out}`.trim().slice(-400) };
+  if (/couldn't find remote ref/i.test(rbText)) return { rc: 0, skipped: true, reason: 'remote-ref-missing' };
+  return { rc: rb.rc || ff.rc || 1, strategy: 'failed', detail: `${rbText || ffText}`.trim().slice(-400) };
 }
 
 function planObjectWrites(repoRoot, deviceId, objects, maxBytes) {
@@ -257,7 +263,7 @@ function ownPathspecs(repoRoot, deviceId) {
       if (isDir(path.join(base, kind, deviceId))) specs.push(`objects/${kind}/${deviceId}`);
     }
   }
-  if (isDir(path.join(repoRoot, 'views'))) specs.push('views');
+  // 派生 views 只写本机 stateDir，不纳入提交；旧仓已有 views/ 兼容忽略（不 add、不删）。
   if (isDir(path.join(repoRoot, 'sync'))) specs.push('sync');
   return specs;
 }
@@ -290,7 +296,15 @@ async function pushWithRetries(repoRoot, remote, branch, retries) {
       const txt = `${pull.err || pull.out}`.trim();
       if (!/couldn't find remote ref/i.test(txt)) {
         abortRebase(repoRoot);
-        last = { rc: pull.rc, detail: `pull --rebase: ${txt.slice(-300)}` };
+        // 拉取失败后不得继续推送：返回失败由调用方降级并保留本地提交。
+        return {
+          rc: pull.rc || 1,
+          attempts: i,
+          remote,
+          remotes: [remote],
+          detail: `pull --rebase: ${txt.slice(-300)}`,
+          stage: 'pull',
+        };
       }
     }
     const push = git(repoRoot, ['push', '--porcelain', remote, `HEAD:refs/heads/${branch}`], { timeout: 180000 });
@@ -361,6 +375,7 @@ export async function syncEngine({
       no_net: Boolean(noNet),
       device_id: deviceId,
       epoch,
+      views_dir: viewsDirFor(repoRoot, stateDir),
       ran: [],
       written: 0,
       unchanged: 0,
@@ -384,8 +399,21 @@ export async function syncEngine({
       push: { rc: 0, skipped: true, remotes: [] },
     };
 
+    // 真正尝试拉取且失败：中止在写对象/重建/提交/推送之前，保留本地原状态并返回可重试降级。
+    if (pull.rc !== 0) {
+      out.ok = false;
+      out.degraded = true;
+      out.rc = EXIT.DEGRADED;
+      out.aborted = true;
+      out.abort_reason = 'pull-failed';
+      out.retryable = true;
+      out.push = { rc: 0, skipped: true, reason: 'pull-failed', remotes: [] };
+      // 不写任何本地状态（含 journal/views/conflicts/manifest），严格保留原状态等待重试。
+      return out;
+    }
+
     if (pullOnly) {
-      out.rc = out.degraded ? EXIT.DEGRADED : EXIT.OK;
+      out.rc = EXIT.OK;
       if (!dryRun && stateDir) journal(stateDir, deviceId, 'sync', { mode: 'pull-only', rc: out.rc, pull: out.pull });
       return out;
     }
@@ -506,10 +534,10 @@ export async function syncEngine({
       }
     }
 
-    // 5) commit（只 add 自身 deviceId 的 objects 目录 + views + sync）
+    // 5) commit（只 add 自身 deviceId 的 objects 目录 + sync；派生 views 留在本机 stateDir）
     if (!dryRun && gitRepo) {
       const specs = ownPathspecs(repoRoot, deviceId);
-      const message = `sync(${deviceId}): objects ${out.written} views ${out.views_written}`;
+      const message = `sync(${deviceId}): objects ${out.written}`;
       out.commit = commitOwn(cfgCtx, repoRoot, deviceId, specs, message);
       if (out.commit.error) out.degraded = true;
     }

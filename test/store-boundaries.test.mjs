@@ -90,7 +90,7 @@ test('指定相同值的多个设备时，resolve local 必须保留选中的设
   assert.equal(result.picked.deviceId, 'b');
   assert.equal(result.view.winner.deviceId, 'b');
   buildViews(ctx);
-  assert.equal(readView(repoRoot, 'auto.next', 'k').winner.deviceId, 'b');
+  assert.equal(readView(repoRoot, 'auto.next', 'k', { stateDir }).winner.deviceId, 'b');
 });
 
 test('updatedAt 按时刻而非时区字符串排序；手动选择旧版本不改变最新更新时间', () => {

@@ -120,7 +120,7 @@ function captureJson(fn) {
   return fn(say).then((rc) => ({ rc, json: JSON.parse(out) }));
 }
 
-test('两设备同 kind 同 key 落各自目录，views 赢家 + 两版可追溯；ls-files 无 state/journal/lock', async () => {
+test('两设备同 kind 同 key 落各自目录，views 在本机 state 赢家 + 两版可追溯；ls-files 无 views/state/journal/lock', async () => {
   const c = cmdFor({ tag: 'two-dev', deviceId: 'dev-a' });
   // 第二设备共享同一数据仓 remote
   const stateB = path.join(c.root, 'state-dev-b');
@@ -138,7 +138,7 @@ test('两设备同 kind 同 key 落各自目录，views 赢家 + 两版可追溯
   const fileA = path.join(c.repo, 'objects', 'auto.next', 'dev-a', 'shared-key.json');
   const fileB = path.join(c.repo, 'objects', 'auto.next', 'dev-b', 'shared-key.json');
   assert.ok(fs.existsSync(fileA) && fs.existsSync(fileB), 'both devices have own object dirs');
-  const view = await readJsonFile(path.join(c.repo, 'views', 'auto.next', 'shared-key.json'));
+  const view = await readJsonFile(path.join(stateB, 'views', 'auto.next', 'shared-key.json'));
   assert.equal(view.winner.deviceId, 'dev-b', 'LWW winner is newer dev-b');
   assert.equal(view.value.next, 'from-b');
   assert.equal(view.versions.length, 2, 'both versions traceable in view');
@@ -150,18 +150,19 @@ test('两设备同 kind 同 key 落各自目录，views 赢家 + 两版可追溯
   // dev-a 再同步（无新对象）应 pull 到 dev-b 的对象并重建 winner
   const resA2 = await syncEngine({ cfgCtx: c.cfgCtx, adapters: async () => [] });
   assert.equal(resA2.rc, 0);
-  const viewA = await readJsonFile(path.join(c.repo, 'views', 'auto.next', 'shared-key.json'));
+  const viewA = await readJsonFile(path.join(c.stateDir, 'views', 'auto.next', 'shared-key.json'));
   assert.equal(viewA.winner.deviceId, 'dev-b');
 
   // 数据仓 git ls-files 不含 .lock / journal / state/
   const ls = gitRun(c.repo, ['ls-files']).out.split('\n').filter(Boolean);
   assert.ok(ls.some((f) => f.startsWith('objects/auto.next/dev-a/')));
   assert.ok(ls.some((f) => f.startsWith('objects/auto.next/dev-b/')));
-  assert.ok(ls.some((f) => f.startsWith('views/auto.next/')));
   assert.ok(ls.some((f) => f.startsWith('sync/manifest-dev-a.json')));
+  assert.equal(ls.some((f) => f.startsWith('views/')), false, '派生 views 不应进入数据仓跟踪面');
+  assert.equal(fs.existsSync(path.join(c.repo, 'views')), false);
   for (const f of ls) {
     assert.ok(!/(\.lock$|journal|^state\/)/.test(f), `unexpected tracked state file: ${f}`);
-    assert.ok(/^(objects|views|sync)\//.test(f), `unexpected tracked path: ${f}`);
+    assert.ok(/^(objects|sync)\//.test(f), `unexpected tracked path: ${f}`);
   }
 
   // 非自身命名空间的文件不会被 git add 进提交
@@ -254,7 +255,7 @@ test('taskboard CAS 同 task 双 version+1 进 conflicts 不静默覆盖；终�
   await syncEngine({ cfgCtx: c.cfgCtx, adapters: async () => [taskA] });
   const rb = await syncEngine({ cfgCtx: cfgB, adapters: async () => [taskB] });
   assert.equal(rb.rc, 0);
-  const view = await readJsonFile(path.join(c.repo, 'views', 'taskboard.task', 't-1.json'));
+  const view = await readJsonFile(path.join(stateB, 'views', 'taskboard.task', 't-1.json'));
   assert.equal(view.versions.length, 2, 'both task versions kept');
   assert.ok(view.conflicts.some((x) => x.reason === 'cas'), 'cas conflict recorded in view');
   const conflict = await readJsonFile(path.join(stateB, 'conflicts', 'taskboard.task', 't-1.json'));
@@ -315,12 +316,13 @@ test('0 字节/截断 object 被剔除跳过；views 只含有效对象', async 
   assert.ok(!fs.existsSync(emptyPath));
   const stats = buildViews({ repoRoot: c.repo, stateDir: c.stateDir });
   assert.equal(stats.views, 1);
-  assert.ok(!fs.existsSync(path.join(c.repo, 'views', 'auto.next', 'empty.json')));
-  assert.ok(!fs.existsSync(path.join(c.repo, 'views', 'auto.next', 'broken.json')));
-  assert.ok(fs.existsSync(path.join(c.repo, 'views', 'auto.next', 'good.json')));
+  assert.ok(!fs.existsSync(path.join(c.stateDir, 'views', 'auto.next', 'empty.json')));
+  assert.ok(!fs.existsSync(path.join(c.stateDir, 'views', 'auto.next', 'broken.json')));
+  assert.ok(fs.existsSync(path.join(c.stateDir, 'views', 'auto.next', 'good.json')));
+  assert.equal(fs.existsSync(path.join(c.repo, 'views')), false);
 });
 
-test('断网/远端不可达降级 rc=3 且本地进度保留；journal 落在 state', async () => {
+test('断网/远端不可达时真正拉取失败中止且保留原状态；--no-net 本地进度保留并落 state views', async () => {
   const root = tmpRoot('offline');
   const repo = path.join(root, 'data');
   fs.mkdirSync(repo, { recursive: true });
@@ -333,29 +335,49 @@ test('断网/远端不可达降级 rc=3 且本地进度保留；journal 落在 s
   const cfgCtx = cfgFor(root, { deviceId: 'dev-a', repoDir: repo, stateDir, branch: 'sync/v1' });
   const at = '2026-01-01T00:00:00.000Z';
   const obj = nextObj('dev-a', 'offline-1', 'keep-me', at);
+  const headBefore = gitRun(repo, ['rev-parse', 'HEAD']).out;
 
+  // 1) 真正尝试拉取且不可达：中止在写对象/重建/提交/推送之前
   const res = await syncEngine({ cfgCtx, adapters: async () => [obj] });
   assert.equal(res.degraded, true, 'unreachable remote should degrade');
   assert.equal(res.rc, 3, 'EXIT.DEGRADED');
   assert.equal(res.ok, false);
-  assert.notEqual(res.push.rc, 0);
-  // 本地进度完整保留：对象文件 + views + 本地 commit + journal
-  assert.ok(fs.existsSync(path.join(repo, 'objects', 'auto.next', 'dev-a', 'offline-1.json')));
-  assert.ok(fs.existsSync(path.join(repo, 'views', 'auto.next', 'offline-1.json')));
-  assert.ok(fs.existsSync(path.join(repo, 'sync', 'manifest-dev-a.json')));
-  const tracked = gitRun(repo, ['ls-files']).out.split('\n').filter(Boolean);
-  assert.ok(tracked.includes('objects/auto.next/dev-a/offline-1.json'), 'local commit retained');
-  assert.ok(fs.existsSync(path.join(stateDir, 'journal-dev-a.jsonl')), 'journal in state dir');
-  assert.ok(!fs.existsSync(path.join(repo, 'journal-dev-a.jsonl')));
-  // 仅拉取失败时也如实报告降级，并返回保留的本地水位。
+  assert.equal(res.aborted, true);
+  assert.equal(res.retryable, true);
+  assert.equal(res.written, 0);
+  assert.equal(res.push.skipped, true);
+  assert.equal(gitRun(repo, ['rev-parse', 'HEAD']).out, headBefore);
+  assert.ok(!fs.existsSync(path.join(repo, 'objects', 'auto.next', 'dev-a', 'offline-1.json')));
+  assert.ok(!fs.existsSync(path.join(repo, 'sync', 'manifest-dev-a.json')));
+  assert.ok(!fs.existsSync(path.join(repo, 'views')));
+  assert.ok(!fs.existsSync(path.join(stateDir, 'views')));
+  // 仅拉取失败时也如实报告降级，不写对象、水位不变
   const pulled = await syncEngine({ cfgCtx, pullOnly: true });
   assert.equal(pulled.rc, 3);
   assert.equal(pulled.ok, false);
   assert.equal(pulled.degraded, true);
   assert.equal(pulled.manifest.after, res.manifest.after);
+  assert.ok(!fs.existsSync(path.join(repo, 'objects', 'auto.next', 'dev-a', 'offline-1.json')));
   // runSync 返回 3
   const rc = await runSync({ cfgCtx, args: { noNet: false }, say: () => {}, warn: () => {}, quiet: true });
   assert.equal(rc, 3);
+
+  // 2) 显式本地模式 --no-net：不尝试远端，本地增量/提交/水位完整保留
+  const local = await syncEngine({ cfgCtx, noNet: true, adapters: async () => [obj] });
+  assert.equal(local.rc, 0);
+  assert.equal(local.pull.skipped, true);
+  assert.equal(local.push.skipped, true);
+  assert.equal(local.written, 1);
+  // 本地进度完整保留：对象文件 + state views + 本地 commit + journal
+  assert.ok(fs.existsSync(path.join(repo, 'objects', 'auto.next', 'dev-a', 'offline-1.json')));
+  assert.ok(fs.existsSync(path.join(stateDir, 'views', 'auto.next', 'offline-1.json')));
+  assert.ok(!fs.existsSync(path.join(repo, 'views')));
+  assert.ok(fs.existsSync(path.join(repo, 'sync', 'manifest-dev-a.json')));
+  const tracked = gitRun(repo, ['ls-files']).out.split('\n').filter(Boolean);
+  assert.ok(tracked.includes('objects/auto.next/dev-a/offline-1.json'), 'local commit retained');
+  assert.equal(tracked.some((f) => f.startsWith('views/')), false, 'views 不提交进数据仓');
+  assert.ok(fs.existsSync(path.join(stateDir, 'journal-dev-a.jsonl')), 'journal in state dir');
+  assert.ok(!fs.existsSync(path.join(repo, 'journal-dev-a.jsonl')));
 });
 
 test('并发 sync：第二个 LockBusy 不崩溃（runSync 跳过 0）', async () => {
@@ -451,7 +473,7 @@ test('export / import / resolve / --dry-run 语义与阴性用例', async () => 
   }));
   assert.equal(pickedRes.rc, 0);
   assert.equal(pickedRes.json.picked.hash, objA.hash);
-  const viewAfter = await readJsonFile(path.join(c.repo, 'views', 'auto.next', 'k-lww.json'));
+  const viewAfter = await readJsonFile(path.join(stateB, 'views', 'auto.next', 'k-lww.json'));
   assert.equal(viewAfter.winner.hash, objA.hash, 'picked winner applied to view');
   assert.equal(viewAfter.value.next, 'older');
   const conflictAfter = await readJsonFile(path.join(stateB, 'conflicts', 'auto.next', 'k-lww.json'));

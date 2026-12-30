@@ -1,5 +1,6 @@
-// 对象仓库存储：objects/<kind>/<deviceId>/<fileKey>.json、views/<kind>/<fileKey>.json、
-// sync/manifest-<deviceId>.json、sync/epoch-<deviceId>.json；journal/lock/conflicts 只在 state 目录。
+// 对象仓库存储：objects/<kind>/<deviceId>/<fileKey>.json、sync/manifest-<deviceId>.json、sync/epoch-<deviceId>.json；
+// 派生 views 与 journal/lock/conflicts 只写本机 state 目录（stateDir/views），不进入数据仓 git 合并面。
+// 兼容：低层调用未提供 stateDir 时仍回退 repoRoot/views（非权威本机缓存，不随数据仓提交）。
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -254,12 +255,23 @@ export function pruneEmptyObjects(repoRoot) {
   return pruneEmptyFiles(repoRoot);
 }
 
-export function viewPath(repoRoot, kind, key) {
-  return path.join(repoRoot, 'views', kind, fileKeyOf(key));
+// 派生视图默认目录：stateDir/views（每台设备本机）；无 stateDir 时仅低层 API 回退 repoRoot/views。
+export function viewsDirFor(repoRoot, stateDir) {
+  return stateDir ? path.join(stateDir, 'views') : path.join(repoRoot, 'views');
 }
 
-export function writeView(repoRoot, kind, key, view) {
-  const target = viewPath(repoRoot, kind, key);
+function stateDirOf(opts) {
+  if (!opts) return '';
+  if (typeof opts === 'string') return opts;
+  return opts.stateDir || '';
+}
+
+export function viewPath(repoRoot, kind, key, opts = {}) {
+  return path.join(viewsDirFor(repoRoot, stateDirOf(opts)), kind, fileKeyOf(key));
+}
+
+export function writeView(repoRoot, kind, key, view, opts = {}) {
+  const target = viewPath(repoRoot, kind, key, opts);
   const text = JSON.stringify(view, null, 1) + '\n';
   if (fileExists(target)) {
     try {
@@ -270,8 +282,8 @@ export function writeView(repoRoot, kind, key, view) {
   return { written: true, path: target };
 }
 
-export function readView(repoRoot, kind, key) {
-  return readJson(viewPath(repoRoot, kind, key), null);
+export function readView(repoRoot, kind, key, opts = {}) {
+  return readJson(viewPath(repoRoot, kind, key, opts), null);
 }
 
 export function manifestPath(repoRoot, deviceId) {

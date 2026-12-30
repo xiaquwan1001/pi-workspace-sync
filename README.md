@@ -25,20 +25,32 @@ pws --help
 pws init                                  # 生成 ~/.config/pi-workspace-sync/config.toml + 数据仓 + device.id/epoch（不联网）
 pws init --install --dry-run              # 打印 pws-*.timer systemd 单元模板
 pws doctor --json                         # 打印有效配置、来源、路径与体检项
-pws status                                # 本机同步水位 + 数据仓各设备 object/manifest 计数 + 冲突清单（纯本地）
-pws sync                                  # 跑 adapter → 对象 → 重建 views → git publish（可 --no-net/--pull-only/--push-only）
-pws export / import / resolve / rebuild   # 对象同步层命令（import 只读镜像默认拒绝；rebuild 重算 views/冲突）
+pws status                                # 本机同步水位 + 数据仓各设备 object/manifest 计数 + 本机 views/冲突清单（纯本地）
+pws sync                                  # 跑 adapter → 对象 → 本机重建 views → git publish（可 --no-net/--pull-only/--push-only）
+pws export / import / resolve / rebuild   # 对象同步层命令（import 只读镜像默认拒绝；rebuild 重算本机 views/冲突）
 pws selftest                              # 本地夹具自检（无网络）
 ```
 
-配置与数据分离：配置 `~/.config/pi-workspace-sync/config.toml`；数据仓 `~/.local/share/pi-workspace-sync/repo`（分支 `sync/v1`）；状态/锁/journal/冲突 `~/.local/state/pi-workspace-sync`；inbox `~/.cache/pi-workspace-sync/inbox`。
+配置与数据分离：配置 `~/.config/pi-workspace-sync/config.toml`；数据仓 `~/.local/share/pi-workspace-sync/repo`（分支 `sync/v1`）；状态/锁/journal/冲突/本机派生视图 `~/.local/state/pi-workspace-sync`（视图在其 `views/` 子目录）；inbox `~/.cache/pi-workspace-sync/inbox`。
 旧配置 `~/.config/pi-relay/config.toml` 与旧数据仓 `~/pi-relay` 仅作只读回退，不删不改。
+
+## 数据仓权威内容与本机派生视图
+
+- **数据仓（跨设备 git 合并面）只保存权威输入与水位**：`objects/<kind>/<deviceId>/<fileKey>.json` 是各设备不可变的输入对象，`sync/manifest-<deviceId>.json`、`sync/epoch-<deviceId>.json` 是水位；提交/发布只 `git add` 自身设备 `objects/` 与 `sync/`，不改他人对象、不强制 push。
+- **派生视图与冲突元数据只在本机状态目录**：`status`/`rebuild`/`readView` 读取的本机视图位于 `$stateDir/views/<kind>/<fileKey>.json`（默认 `~/.local/state/pi-workspace-sync/views`），冲突在 `$stateDir/conflicts/`；它们由全部设备的权威对象确定性重放生成，可随时 `pws rebuild` 丢弃重建。视图/冲突不属于数据仓 git 跟踪面，因此不同设备各自重算不会制造跨设备 merge 冲突。
+- **旧仓兼容与迁移**：旧数据仓历史里已有的被跟踪 `views/` 不再被读取、写入或提交，新版本也不会删除远端历史或改写旧提交；它们仅作为非权威旧缓存留在原处。迁移只需升级后跑一次 `pws rebuild`（或下一次 `pws sync`）把视图材质化到本机 `$stateDir/views`。若旧 `views/` 仍在工作树中且被跟踪，可自行决定是否清理，但不要把它当作权威数据。
+- **只读边界**：本机重建的视图只是派生展示，不是写回任务板 DB、mailbox、auto/next 等宿主状态的路径；写回只走 `pws import`（v1 为只读镜像，默认拒绝）。宿主运行态对 `status`/`rebuild`/`resolve`/sync 采集保持只读。
+
+## 拉取失败中止
+
+- `pws sync` 真正尝试拉取远端且失败（冲突、不可达、认证失败等）时，会在采集/写对象/重建视图/提交/推送**之前**中止，保留本地 HEAD、对象、manifest 水位、视图与冲突原状，并返回可重试的降级结果（`rc=3`，JSON 含 `degraded:true`、`aborted:true`、`abort_reason:"pull-failed"`、`retryable:true`，`push.skipped:true`）。
+- 显式本地模式 `--no-net`（以及 `--dry-run`/无远端/无 git 仓）不算拉取失败，仍做本地增量并在有 git 仓时本地提交，但不尝试远端；`--pull-only` 仍只拉取，不写对象、manifest 或本机视图。推送重试里的 rebase-pull 失败同样不会继续推送。
 
 对象键最长 200 个 UTF-16 码元，且经过 `encodeURIComponent` 编码、加上 `.json` 后的文件名不能超过 255 字节。无法落盘的键计入 `invalid`，不影响同批其他对象。
 
 `pws resolve --pick local` 或 `--pick remote` 只裁决当前版本和冲突集合。设备提交新版本或租约到期后，重建会重新判断冲突；不能选取已过期的租约。
 
-同一数据仓的所有写者须共用一个状态目录（`stateDir`）。`sync`、`rebuild`、`resolve` 及数据仓拉取和发布共用其中的 `sync.lock`；不同状态目录之间不互斥，升级时不要并行运行旧版。锁忙时 `resolve` 跳过且返回 0，不能仅凭退出码确认裁决已落盘；用 `resolve --list` 复核后重试。`status --pull` 此时只展示本地副本，JSON 标记 `pull.skipped` 和 `reason: "busy"`。
+同一数据仓的所有写者须共用一个状态目录（`stateDir`），本机视图也按该 `stateDir` 隔离。`sync`、`rebuild`、`resolve` 及数据仓拉取和发布共用其中的 `sync.lock`，保护同一 `stateDir` 下的数据仓写入和本机视图/冲突重建；**不同状态目录之间不互斥**，升级时不要并行运行旧版，也不要把该锁当作跨设备/跨状态目录的分布式锁。锁忙时 `resolve` 跳过且返回 0，不能仅凭退出码确认裁决已落盘；用 `resolve --list` 复核后重试。`status --pull` 此时只展示本地副本，JSON 标记 `pull.skipped` 和 `reason: "busy"`。
 
 ## 完整快照、删除语义与源契约
 
@@ -46,7 +58,7 @@ pws selftest                              # 本地夹具自检（无网络）
 - 只有 `complete` 的 kind 才与本设备已提交的观测集合比较：本轮完整集合中消失的 key 会生成 `tombstone: true`、`rev.deleted: true`、`rev.baseHash` 指向旧版本的删除/失效对象并写入本设备命名空间；第二次无变化同步写入 0、不推进 manifest 水位。`partial`/`missing`/`error`/`unsupported` 只记可见错误，不推断删除、不覆盖旧对象，也不影响其它 adapter 产出。
 - 合并层按既有策略消费 tombstone：LWW/or-set/append-only 取更新修订的 tombstone（view 标 `deleted: true`、`value: null`）；device-scoped 移除该设备旧条目；CAS 把 tombstone 作为终态删除修订参与冲突记录；租约 OR-Set+TTL 跳过失效声明，全为 tombstone 时清空 `declarations`/`owner`。空有效源集合（例如 next 目录存在但无标记）会删除旧视图对象；源目录/DB 根本不存在则保持旧对象不猜测删除。
 - taskboard adapter 校验源 SQLite `PRAGMA user_version` 并声明支持范围（见 protocol 的 `TASKBOARD_SOURCE_SCHEMA`，当前 0–9，0 表示未写版本的旧库），同时核对已知表列；未知版本/未知列返回 `unsupported`/错误并保持 taskboard 旧对象不变（空表也不会触发整批删除）。租约按 `expires_at` 与构建时的 `now` 展示 `active`/`validity`（过期或缺失到期时间均不活跃）；同步层不回收、不写回任务板 DB。
-- `sync --dry-run` 只报告拟写入/拟删除数量，不落 tombstone、不改 manifest 水位、不改 views；`sync --json` 输出包含 `errors`、`adapter_status`、`deleted`/`deleted_keys`。新增 `rev.deleted` 为可选兼容字段，v1 对象信封与旧对象读取不变。
+- `sync --dry-run` 只报告拟写入/拟删除数量，不落 tombstone、不改 manifest 水位、不改 views；`sync --json` 输出包含 `errors`、`adapter_status`、`deleted`/`deleted_keys`（以及 `views_dir` 指向本机视图目录）。新增 `rev.deleted` 为可选兼容字段，v1 对象信封与旧对象读取不变。
 
 ## 验证
 

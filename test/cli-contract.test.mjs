@@ -257,8 +257,10 @@ test('status --json 纯本地输出 objects/manifests/devices/conflicts/legacy�
   const objDir = path.join(init.data_dir, 'objects', 'auto.next', init.device_id);
   fs.mkdirSync(objDir, { recursive: true });
   fs.writeFileSync(path.join(objDir, 'k1.json'), '{}');
-  fs.mkdirSync(path.join(init.data_dir, 'views', 'auto.next'), { recursive: true });
-  fs.writeFileSync(path.join(init.data_dir, 'views', 'auto.next', 'k1.json'), '{}');
+  const stateViews = path.join(home, '.local', 'state', 'pi-workspace-sync', 'views', 'auto.next');
+  fs.mkdirSync(stateViews, { recursive: true });
+  fs.writeFileSync(path.join(stateViews, 'k1.json'), '{}');
+  assert.equal(fs.existsSync(path.join(init.data_dir, 'views')), false);
   fs.writeFileSync(path.join(init.data_dir, 'sync', `manifest-${init.device_id}.json`), JSON.stringify({ seq: 3, updatedAt: '2026-01-01T00:00:00Z' }));
   const conflictDir = path.join(home, '.local', 'state', 'pi-workspace-sync', 'conflicts', 'auto.next');
   fs.mkdirSync(conflictDir, { recursive: true });

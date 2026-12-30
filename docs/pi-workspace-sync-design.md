@@ -38,12 +38,12 @@
 |---|---|---|
 | `pws init` | 生成配置（含稳定 `device.id` UUID + aliases）、数据仓目录、epoch；`--install --dry-run` 打印 systemd 单元 | 写配置/state；不联网 |
 | `pws doctor` | 有效配置、来源、路径体检、设备身份归一、legacy 回退项 | 只读 |
-| `pws status` | 本机同步水位 + 数据仓各设备 manifest/object 计数 + 待裁决冲突（**纯本地，不做 ssh 探测**） | 只读（`--pull` 可选拉仓） |
-| `pws sync` | 跑启用的 adapter → 对象信封（`objects/<kind>/<deviceId>/`）→ 重建 `views/` → git publish（`--no-net`/`--pull-only`/`--push-only`/`--kind`/`--adapter`） | 写数据仓/state；可联网 |
+| `pws status` | 本机同步水位 + 数据仓各设备 manifest/object 计数 + 本机 state views/待裁决冲突（**纯本地，不做 ssh 探测**） | 只读（`--pull` 可选拉仓） |
+| `pws sync` | 跑启用的 adapter → 对象信封（`objects/<kind>/<deviceId>/`）→ 本机 state `views/` 重建 → git publish（`--no-net`/`--pull-only`/`--push-only`/`--kind`/`--adapter`） | 写数据仓权威对象/水位与 state；可联网 |
 | `pws export` | 导出对象信封到 stdout/目录（不写仓、不联网） | 只读 |
 | `pws import` | 显式写回本机；v1 `writableKinds=[]` 一律拒绝并退出 1（`--dry-run` 只列将写项） | 默认无写 |
-| `pws resolve` | 列出/裁决冲突（`--list` / `--pick <local|remote|hash>`） | 写 views/state |
-| `pws rebuild` | 从 `objects/` 重新计算全部 `views/` 与冲突清单（可丢弃重建；`--kind` 限定） | 写数据仓 views/state |
+| `pws resolve` | 列出/裁决冲突（`--list` / `--pick <local|remote|hash>`） | 写 state views/conflicts |
+| `pws rebuild` | 从 `objects/` 重新计算全部本机 `stateDir/views` 与冲突清单（可丢弃重建；`--kind` 限定） | 写 state views/conflicts |
 | `pws selftest` | 本地夹具自检（无网络） | 无 |
 | `pws pullself` | 仅拉取共享数据仓（保留，供定时器） | 写数据仓/state；联网 |
 
@@ -90,3 +90,12 @@
 - **删除修订**：引擎以本设备在数据仓中已提交的非 tombstone 对象为基线，与当前完整集合比较；消失的 key 生成 `tombstone: true` 的 v1 对象，`rev` 带 `deleted: true`、`baseHash`（旧版本 hash）与严格递增的 `at`，同 key 覆盖本设备旧版本。二次无变化同步不产生新对象/删除对象。`dry-run` 只计算计划，不写 tombstone/views/manifest。
 - **合并行为**：LWW/or-set/append-only 由 tombstone 按修订时间胜出并输出 `deleted: true`、`value: null`；device-scoped 过滤已删除设备的条目，全部删除时 winner 为 null；CAS 把 tombstone 视为终态删除修订并保留冲突元数据；lease 的 OR-Set+TTL 只聚合未删除条目，`active` 需要 `expires_at` 存在且晚于构建 `now`（缺失到期时间不再永远活跃），全为 tombstone 时 `declarations: []`、`owner: null`。另一设备仅 `rebuild` 也读取 tombstone，不会复活旧值。
 - **源所有权**：taskboard 只校验并读取 `PRAGMA user_version` 与已知列（当前支持 0–9），不迁移、不回收、不改写 DB；租约有效性只按源 `expires_at` 展示，不在同步层复制任务板 reap 策略。协议新增可选 `rev.deleted` 与 `TASKBOARD_SOURCE_SCHEMA` 常量，旧 v1 对象缺省按非 tombstone 兼容读取。
+
+
+## 派生视图隔离与拉取失败中止（ARCH-07）
+
+- **数据仓权威内容**：跨设备 git 合并面只保留 `objects/<kind>/<deviceId>/`（不可变输入对象）与 `sync/manifest-*`、`sync/epoch-*`（水位）。`sync`/发布只提交自身设备的对象目录与 `sync/`，不改他人对象、不强制 push。
+- **派生视图本机化**：`views/<kind>/<fileKey>.json` 与 `conflicts/` 只是从全部设备权威对象确定性重放的派生输出，默认写到各机状态目录 `$stateDir/views`、`$stateDir/conflicts`，不进入数据仓 git 提交与合并面；`status`/`rebuild`/`readView`/`resolve` 均按 `stateDir` 读写。低层 API 未提供 `stateDir` 时回退的 `repoRoot/views` 仅是非权威本机缓存，绝不能提交或参与合并。
+- **旧仓兼容**：旧数据仓历史中已跟踪的 `views/` 被兼容忽略（不读、不写、不提交、不删除），远端历史与旧提交保留；升级后跑 `pws rebuild` 或下一次 `pws sync` 将视图材质化到新 `$stateDir/views`。视图只是派生展示，不是写回任务板/mailbox 的通道；写回仍只经 `pws import`（v1 只读镜像默认拒绝）。
+- **拉取失败中止**：真正尝试拉取且失败（rebase 冲突、远端不可达、认证失败等）时，`syncEngine` 在采集、写对象、重建视图、更新 manifest/epoch、本地提交和推送之前返回可重试降级结果（`rc=3`、`degraded:true`、`aborted:true`、`abort_reason:"pull-failed"`、`retryable:true`、`push.skipped:true`），本地 HEAD/对象/水位/视图/冲突保持原状。`--no-net`/`--dry-run`/无远端不算拉取失败；`--pull-only` 仍只拉取（失败同样中止且不写对象）。`pushWithRetries` 的 rebase-pull 失败立即返回失败，不继续 push。
+- **锁边界**：同一 `stateDir` 的 `sync.lock` 继续覆盖 `sync`/`pull`/`resolve`/`rebuild`/`publish`；不同 `stateDir` 之间不互斥，该限制不因本任务改变，也不夸大为跨设备锁。

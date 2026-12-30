@@ -148,6 +148,10 @@ function insertDep(db, taskId, dependsOn) {
   db.prepare('INSERT INTO task_deps (task_id, depends_on) VALUES (?, ?)').run(taskId, dependsOn);
 }
 
+function readDevView(dev, kind, key) {
+  return readView(dev.repo, kind, key, { stateDir: dev.stateDir });
+}
+
 function assertNoActiveView(view, label) {
   assert.ok(view, `missing view: ${label}`);
   if (view.kind === 'taskboard.lease') {
@@ -182,12 +186,12 @@ test('完整快照删除：next/租约/依赖/普通任务删除后视图清空�
     const first = await syncEngine({ cfgCtx: a.cfgCtx, noNet: true, now: new Date('2026-01-02T00:00:00.000Z') });
     assert.equal(first.rc, 0, JSON.stringify(first.errors || []));
     assert.ok(first.written >= 6, `first sync should write live objects, got ${first.written}`);
-    assert.equal(readView(a.repo, 'auto.next', 'sess-drop').value.next, 'drop-next');
-    const leaseBefore = readView(a.repo, 'taskboard.lease', 't-keep');
+    assert.equal(readDevView(a, 'auto.next', 'sess-drop').value.next, 'drop-next');
+    const leaseBefore = readDevView(a, 'taskboard.lease', 't-keep');
     assert.equal(leaseBefore.value.declarations.length, 1);
     assert.equal(leaseBefore.value.declarations[0].active, true);
-    assert.equal(readView(a.repo, 'taskboard.dep', 't-keep__t-drop').value.task_id, 't-keep');
-    assert.equal(readView(a.repo, 'taskboard.task', 't-drop').value.title, 'drop task');
+    assert.equal(readDevView(a, 'taskboard.dep', 't-keep__t-drop').value.task_id, 't-keep');
+    assert.equal(readDevView(a, 'taskboard.task', 't-drop').value.title, 'drop task');
 
     // 清除标记、释放租约、删除依赖、删除普通任务
     fs.rmSync(path.join(nextDir, 'drop.json'));
@@ -209,14 +213,14 @@ test('完整快照删除：next/租约/依赖/普通任务删除后视图清空�
       assert.equal(t.rev.deleted, true);
       assert.ok(t.rev.baseHash && t.rev.baseHash.startsWith('sha256:'));
     }
-    assertNoActiveView(readView(a.repo, 'auto.next', 'sess-drop'), 'auto.next drop');
-    assertNoActiveView(readView(a.repo, 'taskboard.task', 't-drop'), 'taskboard.task drop');
-    assertNoActiveView(readView(a.repo, 'taskboard.lease', 't-keep'), 'taskboard.lease released');
-    assertNoActiveView(readView(a.repo, 'taskboard.dep', 't-keep__t-drop'), 'taskboard.dep deleted');
+    assertNoActiveView(readDevView(a, 'auto.next', 'sess-drop'), 'auto.next drop');
+    assertNoActiveView(readDevView(a, 'taskboard.task', 't-drop'), 'taskboard.task drop');
+    assertNoActiveView(readDevView(a, 'taskboard.lease', 't-keep'), 'taskboard.lease released');
+    assertNoActiveView(readDevView(a, 'taskboard.dep', 't-keep__t-drop'), 'taskboard.dep deleted');
     // 未删除项仍然活跃
-    assert.equal(readView(a.repo, 'auto.next', 'sess-keep').value.next, 'keep-next');
-    assert.equal(readView(a.repo, 'taskboard.task', 't-drop').value, null);
-    assert.equal(readView(a.repo, 'taskboard.task', 't-keep').value.title, 'keep task');
+    assert.equal(readDevView(a, 'auto.next', 'sess-keep').value.next, 'keep-next');
+    assert.equal(readDevView(a, 'taskboard.task', 't-drop').value, null);
+    assert.equal(readDevView(a, 'taskboard.task', 't-keep').value.title, 'keep task');
 
     // 第二次无变化：不产生新对象/不推进水位
     const manifestAfterDelete = readManifestFile(a.repo, 'dev-a');
@@ -238,10 +242,10 @@ test('完整快照删除：next/租约/依赖/普通任务删除后视图清空�
     });
     assert.equal(rbRc, 0);
     assert.equal(JSON.parse(rebuilt).ok, true);
-    assertNoActiveView(readView(b.repo, 'auto.next', 'sess-drop'), 'rebuild auto.next drop');
-    assertNoActiveView(readView(b.repo, 'taskboard.task', 't-drop'), 'rebuild taskboard.task drop');
-    assertNoActiveView(readView(b.repo, 'taskboard.lease', 't-keep'), 'rebuild lease released');
-    assertNoActiveView(readView(b.repo, 'taskboard.dep', 't-keep__t-drop'), 'rebuild dep deleted');
+    assertNoActiveView(readDevView(b, 'auto.next', 'sess-drop'), 'rebuild auto.next drop');
+    assertNoActiveView(readDevView(b, 'taskboard.task', 't-drop'), 'rebuild taskboard.task drop');
+    assertNoActiveView(readDevView(b, 'taskboard.lease', 't-keep'), 'rebuild lease released');
+    assertNoActiveView(readDevView(b, 'taskboard.dep', 't-keep__t-drop'), 'rebuild dep deleted');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -276,7 +280,7 @@ test('空有效目录才删；dry-run 不落删除状态/不改水位；源目�
     const afterDryObj = readAllObjects(a.repo).objects.find((o) => o.kind === 'auto.next' && o.key === 'sess-k1');
     assert.equal(afterDryObj.tombstone, false, 'dry-run must not write tombstone');
     assert.equal(readAllObjects(a.repo).objects.filter((o) => o.tombstone).length, 0);
-    assert.equal(readView(a.repo, 'auto.next', 'sess-k1').value.next, 'v1');
+    assert.equal(readDevView(a, 'auto.next', 'sess-k1').value.next, 'v1');
 
     // 源目录根本不存在：不猜测删除
     fs.rmSync(nextDir, { recursive: true, force: true });
@@ -285,7 +289,7 @@ test('空有效目录才删；dry-run 不落删除状态/不改水位；源目�
     assert.equal(missing.deleted, 0, 'missing source dir must not delete');
     assert.equal(missing.written, 0);
     assert.equal(readManifestFile(a.repo, 'dev-a').seq, manifestSeq1);
-    assert.equal(readView(a.repo, 'auto.next', 'sess-k1').value.next, 'v1');
+    assert.equal(readDevView(a, 'auto.next', 'sess-k1').value.next, 'v1');
     const statuses = Object.fromEntries((missing.adapter_status ? Object.entries(missing.adapter_status) : []).map(([id, s]) => [id, s.status]));
     assert.equal(statuses['auto-next'], 'missing');
 
@@ -295,7 +299,7 @@ test('空有效目录才删；dry-run 不落删除状态/不改水位；源目�
     assert.equal(empty.rc, 0);
     assert.equal(empty.deleted, 1);
     assert.equal(empty.written, 1);
-    assertNoActiveView(readView(a.repo, 'auto.next', 'sess-k1'), 'empty valid dir deletion');
+    assertNoActiveView(readDevView(a, 'auto.next', 'sess-k1'), 'empty valid dir deletion');
     assert.equal(empty.manifest.after, manifestSeq1 + 1);
 
     // 再次空 sync：无变化，不写不推水位
@@ -323,8 +327,8 @@ test('源文件损坏/权限/超限/截断只标记不完整，不删除旧对�
 
     const first = await syncEngine({ cfgCtx: a.cfgCtx, noNet: true, now: new Date('2026-01-01T01:00:00.000Z') });
     assert.equal(first.rc, 0);
-    assert.equal(readView(a.repo, 'auto.next', 'sess-good').value.next, 'good-v1');
-    assert.equal(readView(a.repo, 'auto.next', 'sess-bad').value.next, 'bad-v1');
+    assert.equal(readDevView(a, 'auto.next', 'sess-good').value.next, 'good-v1');
+    assert.equal(readDevView(a, 'auto.next', 'sess-bad').value.next, 'bad-v1');
 
     // 删除 good 以便验证 partial 不产生删除推断；把 bad 截断为坏 JSON；再加一个超限文件
     fs.rmSync(path.join(nextDir, 'good.json'));
@@ -346,11 +350,11 @@ test('源文件损坏/权限/超限/截断只标记不完整，不删除旧对�
     assert.equal(second.adapter_status['auto-next'].status, 'partial');
     // 旧对象原样保留
     assert.equal(readAllObjects(a.repo).objects.find((o) => o.kind === 'auto.next' && o.key === 'sess-good').tombstone, false);
-    assert.equal(readView(a.repo, 'auto.next', 'sess-good').value.next, 'good-v1');
-    assert.equal(readView(a.repo, 'auto.next', 'sess-bad').value.next, 'bad-v1');
+    assert.equal(readDevView(a, 'auto.next', 'sess-good').value.next, 'good-v1');
+    assert.equal(readDevView(a, 'auto.next', 'sess-bad').value.next, 'bad-v1');
     assert.equal(readAllObjects(a.repo).objects.some((o) => o.kind === 'auto.next' && o.key === 'sess-huge'), false);
     // 其它 adapter 正常产出新对象
-    assert.equal(readView(a.repo, 'auto.session', 'sess-auto-ok').value.sessionId, 'sess-auto-ok');
+    assert.equal(readDevView(a, 'auto.session', 'sess-auto-ok').value.sessionId, 'sess-auto-ok');
 
     // 权限移除（非 root 环境下才会 readFile 失败；root 直接跳过该子断言环境差异）
     if (typeof process.getuid === 'function' && process.getuid() !== 0) {
@@ -369,7 +373,7 @@ test('源文件损坏/权限/超限/截断只标记不完整，不删除旧对�
           assert.equal(res.deleted, 0);
           assert.ok(res.errors.some((e) => e.adapter === 'auto-next'), 'permission failure must be visible');
           assert.equal(res.adapter_status['auto-next'].status, 'partial');
-          assert.equal(readView(p.repo, 'auto.next', 'sess-locked').value.next, 'locked-v1');
+          assert.equal(readDevView(p, 'auto.next', 'sess-locked').value.next, 'locked-v1');
         } finally {
           fs.chmodSync(lockedFile, 0o600);
         }
@@ -401,9 +405,9 @@ test('taskboard schema 版本声明/未知版本保持旧对象且空结果不�
     });
     const first = await syncEngine({ cfgCtx: a.cfgCtx, noNet: true, now: new Date('2026-01-02T00:00:00.000Z') });
     assert.equal(first.rc, 0);
-    assert.equal(readView(a.repo, 'taskboard.task', 't-old').value.title, 'old task');
-    assert.equal(readView(a.repo, 'taskboard.lease', 't-old').value.declarations.length, 1);
-    assert.equal(readView(a.repo, 'taskboard.dep', 't-old__t-other').value.task_id, 't-old');
+    assert.equal(readDevView(a, 'taskboard.task', 't-old').value.title, 'old task');
+    assert.equal(readDevView(a, 'taskboard.lease', 't-old').value.declarations.length, 1);
+    assert.equal(readDevView(a, 'taskboard.dep', 't-old__t-other').value.task_id, 't-old');
     const oldTaskObj = readAllObjects(a.repo).objects.find((o) => o.kind === 'taskboard.task' && o.key === 't-old');
     const dbHashBefore = sha256File(dbPath);
 
@@ -427,10 +431,10 @@ test('taskboard schema 版本声明/未知版本保持旧对象且空结果不�
       readAllObjects(a.repo).objects.find((o) => o.kind === 'taskboard.task' && o.key === 't-old').hash,
       oldTaskObj.hash,
     );
-    assert.equal(readView(a.repo, 'taskboard.task', 't-old').value.title, 'old task');
-    assert.equal(readView(a.repo, 'taskboard.lease', 't-old').value.declarations.length, 1);
-    assert.equal(readView(a.repo, 'taskboard.dep', 't-old__t-other').value.task_id, 't-old');
-    assert.equal(readView(a.repo, 'auto.next', 'sess-ok').value.next, 'ok-v1');
+    assert.equal(readDevView(a, 'taskboard.task', 't-old').value.title, 'old task');
+    assert.equal(readDevView(a, 'taskboard.lease', 't-old').value.declarations.length, 1);
+    assert.equal(readDevView(a, 'taskboard.dep', 't-old__t-other').value.task_id, 't-old');
+    assert.equal(readDevView(a, 'auto.next', 'sess-ok').value.next, 'ok-v1');
 
     // 损坏/截断 DB：可见错误、保留旧对象
     writeText(dbPath, 'SQLite format 3\0truncated-garbage');
@@ -440,7 +444,7 @@ test('taskboard schema 版本声明/未知版本保持旧对象且空结果不�
     assert.equal(corrupt.deleted, 0);
     assert.ok(corrupt.errors.some((e) => e.adapter === 'taskboard'), 'corrupt DB must report visible error');
     assert.equal(sha256File(dbPath), corruptHash);
-    assert.equal(readView(a.repo, 'taskboard.task', 't-old').value.title, 'old task');
+    assert.equal(readDevView(a, 'taskboard.task', 't-old').value.title, 'old task');
     // 清理未使用变量引用
     assert.ok(dbHashBefore);
   } finally {
@@ -460,7 +464,7 @@ test('源租约按到期/有效性展示而非永远 active；DB 缺失不猜测
     });
     const synced = await syncEngine({ cfgCtx: a.cfgCtx, noNet: true, now: new Date('2026-01-01T00:20:00.000Z') });
     assert.equal(synced.rc, 0);
-    const view = readView(a.repo, 'taskboard.lease', 't-exp');
+    const view = readDevView(a, 'taskboard.lease', 't-exp');
     assert.equal(view.value.owner, null, 'expired source lease must not show active owner');
     assert.equal(view.value.declarations.length, 1);
     assert.equal(view.value.declarations[0].active, false);
