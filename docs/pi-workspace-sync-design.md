@@ -82,3 +82,11 @@
 2. 重建 `node_modules` 软链（`../../pi-workspace-sync-*`）。
 3. 四个 GitHub 仓改名（`xiaquwan1001/pi-workspace-sync-*`）并对齐 package.json 的 repository URL；npm 发布 `pi-workspace-sync-{protocol,adapters,core,cli}@0.3.0`（顺序 protocol→adapters→core→cli）。
 4. 旧 `~/.config/pi-relay/` 配置迁移到 `~/.config/pi-workspace-sync/`（可选，`doctor` 会给提示）；旧数据仓可留作只读回退。
+
+
+## 完整快照、删除语义与源契约（ARCH-06）
+
+- **采集三态 + schema 契约**：各 adapter 新增 `collect(ctx)` 返回 `{ objects, kindStatus, completeKinds, status, errors }`；状态为 `complete` / `partial` / `missing` / `error` / `unsupported`。只有 `complete` kind 允许推断删除；`partial`（截断、超限、权限、坏文件、部分缺失）、`missing`（源目录或 DB 不存在）、`error`、`unsupported`（taskboard `user_version` 不在声明范围或出现未知列）均不发删除、保持旧对象并上报可见错误。`toObjects()` 保留返回数组的旧接口。
+- **删除修订**：引擎以本设备在数据仓中已提交的非 tombstone 对象为基线，与当前完整集合比较；消失的 key 生成 `tombstone: true` 的 v1 对象，`rev` 带 `deleted: true`、`baseHash`（旧版本 hash）与严格递增的 `at`，同 key 覆盖本设备旧版本。二次无变化同步不产生新对象/删除对象。`dry-run` 只计算计划，不写 tombstone/views/manifest。
+- **合并行为**：LWW/or-set/append-only 由 tombstone 按修订时间胜出并输出 `deleted: true`、`value: null`；device-scoped 过滤已删除设备的条目，全部删除时 winner 为 null；CAS 把 tombstone 视为终态删除修订并保留冲突元数据；lease 的 OR-Set+TTL 只聚合未删除条目，`active` 需要 `expires_at` 存在且晚于构建 `now`（缺失到期时间不再永远活跃），全为 tombstone 时 `declarations: []`、`owner: null`。另一设备仅 `rebuild` 也读取 tombstone，不会复活旧值。
+- **源所有权**：taskboard 只校验并读取 `PRAGMA user_version` 与已知列（当前支持 0–9），不迁移、不回收、不改写 DB；租约有效性只按源 `expires_at` 展示，不在同步层复制任务板 reap 策略。协议新增可选 `rev.deleted` 与 `TASKBOARD_SOURCE_SCHEMA` 常量，旧 v1 对象缺省按非 tombstone 兼容读取。

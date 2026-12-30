@@ -7,6 +7,7 @@ import {
   OBJECT_KEY_MAX_LENGTH,
   OBJECT_SCHEMA,
   canonicalize,
+  objectHash,
   validateObject,
 } from '../../protocol/index.mjs';
 import { assertSafeDeviceId, fileExists, readJson, writeTextAtomic } from '../util.mjs';
@@ -91,7 +92,8 @@ export function writeObjects(repoRoot, deviceId, objects = [], { maxBytes } = {}
     }
     const existing = readJson(target, null);
     if (existing && existing.kind === obj.kind && existing.key === obj.key
-      && existing.hash === obj.hash && existing.namespace?.deviceId === deviceId) {
+      && existing.hash === obj.hash && existing.namespace?.deviceId === deviceId
+      && Boolean(existing.tombstone) === Boolean(obj.tombstone)) {
       result.unchanged += 1;
       continue;
     }
@@ -126,6 +128,62 @@ function listObjectFiles(repoRoot) {
   walk(root, 0);
   files.sort();
   return files;
+}
+
+// 生成可合并的删除/失效对象：保留 v1 信封，tombstone=true + rev.deleted/baseHash 记录修订来源。
+// rev.at 严格晚于被替换版本（同毫秒内也能稳定压过旧值）。
+export function buildTombstone(prevObj, { deviceId, at = new Date().toISOString(), reason = 'source-removed' } = {}) {
+  if (!prevObj || typeof prevObj !== 'object') throw new Error('buildTombstone 需要 previous object');
+  const resolvedDevice = String(deviceId || prevObj.namespace?.deviceId || '');
+  const prevAtMs = Date.parse(String(prevObj.rev?.at || '')) || 0;
+  const atMs = Date.parse(String(at)) || Date.now();
+  const effectiveAt = new Date(Math.max(atMs, prevAtMs + 1)).toISOString();
+  const value = {
+    deleted: true,
+    deletedAt: effectiveAt,
+    reason,
+  };
+  if (prevObj.kind === 'taskboard.task') {
+    if (prevObj.value?.id !== undefined) value.id = prevObj.value.id;
+    const version = Number(prevObj.value?.version);
+    if (Number.isFinite(version)) value.version = version;
+  }
+  if (prevObj.kind === 'taskboard.lease' || prevObj.kind === 'taskboard.dep') {
+    if (prevObj.value?.task_id !== undefined) value.task_id = prevObj.value.task_id;
+  }
+  if (prevObj.kind === 'taskboard.dep' && prevObj.value?.depends_on !== undefined) {
+    value.depends_on = prevObj.value.depends_on;
+  }
+  return {
+    schema: prevObj.schema || OBJECT_SCHEMA,
+    kind: prevObj.kind,
+    namespace: {
+      deviceId: resolvedDevice,
+      scope: prevObj.namespace?.scope || 'shared',
+      project: prevObj.namespace?.scope === 'project' ? (prevObj.namespace?.project ?? null) : null,
+    },
+    key: prevObj.key,
+    rev: {
+      seq: (Number(prevObj.rev?.seq) || 0) + 1,
+      at: effectiveAt,
+      baseHash: prevObj.hash || null,
+      origin: resolvedDevice,
+      deleted: true,
+      reason,
+    },
+    value,
+    tombstone: true,
+    hash: objectHash(value),
+  };
+}
+
+// 读取本设备已提交对象（用于与本轮完整快照比较，生成删除/失效对象）。
+export function readDeviceObjects(repoRoot, deviceId, { kinds = null } = {}) {
+  const { objects, skipped } = readAllObjects(repoRoot, { kinds });
+  return {
+    objects: objects.filter((obj) => obj.namespace?.deviceId === deviceId),
+    skipped,
+  };
 }
 
 // 读取全部设备 objects；跳过 0 字节文件与非法/截断 JSON 并计数。

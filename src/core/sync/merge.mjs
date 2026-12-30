@@ -35,6 +35,7 @@ function normalizeEntry(obj) {
     rev: obj.rev || null,
     version: versionOf(obj),
     state: obj.value?.state ?? null,
+    tombstone: Boolean(obj.tombstone === true || obj.rev?.deleted === true),
     obj,
   };
 }
@@ -70,6 +71,7 @@ function publicVersion(e) {
     at: e.at,
     version: e.version,
     state: e.state,
+    tombstone: Boolean(e.tombstone),
   };
 }
 
@@ -84,8 +86,21 @@ function makeBaseView(kind, key, entries) {
     versions: sortEntries(entries).map(publicVersion),
     winner: null,
     value: null,
+    deleted: false,
     conflicts: [],
   };
+}
+
+function applyWinner(view, winner) {
+  if (winner.tombstone) {
+    view.deleted = true;
+    view.value = null;
+    view.winner = { hash: winner.hash, deviceId: winner.deviceId, at: winner.at };
+    return;
+  }
+  view.deleted = false;
+  view.value = winner.obj.value;
+  view.winner = { hash: winner.hash, deviceId: winner.deviceId, at: winner.at };
 }
 
 function distinctHashes(entries) {
@@ -135,8 +150,7 @@ function mergeLww(kind, key, entries, { preferred = null, now } = {}) {
     winner = picked;
     view.resolved = true;
   }
-  view.winner = { hash: winner.hash, deviceId: winner.deviceId, at: winner.at };
-  view.value = winner.obj.value;
+  applyWinner(view, winner);
   if (!picked) view.conflicts = conflictEntries;
   return {
     view,
@@ -148,7 +162,7 @@ function mergeLww(kind, key, entries, { preferred = null, now } = {}) {
 
 function mergeDeviceScoped(kind, key, entries) {
   const view = makeBaseView(kind, key, entries);
-  // 同设备内按 LWW 取最新；不跨设备合并。
+  // 同设备内按 LWW 取最新；不跨设备合并。设备的最新对象为 tombstone 时该设备声明失效。
   const byDevice = new Map();
   for (const e of entries) {
     const prev = byDevice.get(e.deviceId);
@@ -156,7 +170,10 @@ function mergeDeviceScoped(kind, key, entries) {
   }
   view.deviceScoped = true;
   view.devices = {};
+  const live = [];
   for (const [devId, e] of [...byDevice.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    if (e.tombstone) continue;
+    live.push(e);
     view.devices[devId] = {
       hash: e.hash,
       at: e.at,
@@ -164,7 +181,13 @@ function mergeDeviceScoped(kind, key, entries) {
       value: e.obj.value,
     };
   }
-  const winner = pickMax([...byDevice.values()]);
+  if (!live.length) {
+    view.deleted = true;
+    view.winner = null;
+    view.value = null;
+    return { view, conflict: null };
+  }
+  const winner = pickMax(live);
   view.winner = { hash: winner.hash, deviceId: winner.deviceId, at: winner.at };
   view.value = winner.obj.value;
   return { view, conflict: null };
@@ -172,10 +195,10 @@ function mergeDeviceScoped(kind, key, entries) {
 
 function mergeSetLike(kind, key, entries) {
   // or-set / append-only：同 key 全部版本保留在 versions；winner 取最新，不丢历史。
+  // 删除以带修订时间的 tombstone 参与同一 key 的 LWW 比较，删除后旧值不再作为 winner。
   const view = makeBaseView(kind, key, entries);
   const winner = pickMax(entries);
-  view.winner = { hash: winner.hash, deviceId: winner.deviceId, at: winner.at };
-  view.value = winner.obj.value;
+  applyWinner(view, winner);
   return { view, conflict: null };
 }
 
@@ -186,8 +209,9 @@ function mergeCas(kind, key, entries, { preferred = null, now } = {}) {
     if (a.version !== b.version) return a.version - b.version;
     return compareLww(a, b);
   };
-  const terminal = entries.filter((e) => TERMINAL_STATES.has(String(e.state ?? '')));
-  const nonTerminal = entries.filter((e) => !TERMINAL_STATES.has(String(e.state ?? '')));
+  const isTerminal = (e) => e.tombstone || TERMINAL_STATES.has(String(e.state ?? ''));
+  const terminal = entries.filter(isTerminal);
+  const nonTerminal = entries.filter((e) => !isTerminal(e));
   const conflictEntries = [];
   let winner;
   if (terminal.length) {
@@ -224,8 +248,20 @@ function mergeCas(kind, key, entries, { preferred = null, now } = {}) {
   }
   const picked = findPreferred(entries, preferred);
   if (picked) { winner = picked; view.resolved = true; }
-  view.winner = { hash: winner.hash, deviceId: winner.deviceId, at: winner.at, version: winner.version };
-  view.value = winner.obj.value;
+  if (winner.tombstone) {
+    view.deleted = true;
+    view.value = null;
+  } else {
+    view.deleted = false;
+    view.value = winner.obj.value;
+  }
+  view.winner = {
+    hash: winner.hash,
+    deviceId: winner.deviceId,
+    at: winner.at,
+    version: winner.version,
+    ...(winner.tombstone ? { tombstone: true } : {}),
+  };
   view.terminal = terminal.length > 0;
   if (!picked) view.conflicts = conflictEntries;
   return {
@@ -238,9 +274,23 @@ function mergeCas(kind, key, entries, { preferred = null, now } = {}) {
 
 function mergeLease(kind, key, entries, { now = Date.now(), preferred = null } = {}) {
   const view = makeBaseView(kind, key, entries);
+  const liveEntries = entries.filter((e) => !e.tombstone);
+  const tombstoneEntries = entries.filter((e) => e.tombstone);
+  if (!liveEntries.length && tombstoneEntries.length) {
+    let taskId = key;
+    for (const e of tombstoneEntries) {
+      const val = e.obj.value || {};
+      if (val.task_id !== undefined) taskId = String(val.task_id);
+    }
+    view.deleted = true;
+    view.winner = null;
+    view.value = { task_id: taskId, owner: null, declarations: [], contention: false };
+    view.conflicts = [];
+    return { view, conflict: null };
+  }
   const declarations = new Map();
   let taskId = key;
-  for (const e of entries) {
+  for (const e of liveEntries) {
     const val = e.obj.value || {};
     if (val.task_id !== undefined) taskId = String(val.task_id);
     const raws = Array.isArray(val.declarations) && val.declarations.length
@@ -251,6 +301,9 @@ function mergeLease(kind, key, entries, { now = Date.now(), preferred = null } =
       const owner = d?.owner ?? val.owner ?? null;
       const expiresAt = d?.expiresAt ?? val.expires_at ?? null;
       const keyId = `${devId}|${owner}|${expiresAt}`;
+      const expiresMs = expiresAt == null ? NaN : timeValue(expiresAt);
+      const hasExpiry = expiresAt !== null && expiresAt !== undefined && Number.isFinite(expiresMs);
+      const active = hasExpiry && expiresMs > now;
       if (!declarations.has(keyId)) {
         declarations.set(keyId, {
           deviceId: devId,
@@ -259,7 +312,9 @@ function mergeLease(kind, key, entries, { now = Date.now(), preferred = null } =
           heartbeatAt: val.heartbeat_at ?? null,
           claimedAt: val.claimed_at ?? null,
           attempt: val.attempt ?? null,
-          active: expiresAt == null || timeValue(expiresAt) > now,
+          active,
+          validity: active ? 'active' : (hasExpiry ? 'expired' : 'unknown-expiry'),
+          observedAt: val.observedAt ?? e.at ?? null,
           sourceHash: e.hash,
         });
       }
@@ -280,10 +335,10 @@ function mergeLease(kind, key, entries, { now = Date.now(), preferred = null } =
   }
   let winner = null;
   if (active.length === 1) {
-    winner = entries.find((e) => e.hash === active[0].sourceHash) || pickMax(entries);
+    winner = liveEntries.find((e) => e.hash === active[0].sourceHash) || pickMax(liveEntries);
   }
   // TTL 会在对象版本未变时淘汰声明；历史裁决也不能复活已过期的租约。
-  const preferredEntry = findPreferred(entries, preferred);
+  const preferredEntry = findPreferred(liveEntries, preferred);
   const picked = preferredEntry && active.some((d) => d.sourceHash === preferredEntry.hash)
     ? preferredEntry : null;
   if (picked) { winner = picked; view.resolved = true; }

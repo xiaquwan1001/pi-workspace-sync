@@ -40,6 +40,14 @@ pws selftest                              # 本地夹具自检（无网络）
 
 同一数据仓的所有写者须共用一个状态目录（`stateDir`）。`sync`、`rebuild`、`resolve` 及数据仓拉取和发布共用其中的 `sync.lock`；不同状态目录之间不互斥，升级时不要并行运行旧版。锁忙时 `resolve` 跳过且返回 0，不能仅凭退出码确认裁决已落盘；用 `resolve --list` 复核后重试。`status --pull` 此时只展示本地副本，JSON 标记 `pull.skipped` 和 `reason: "busy"`。
 
+## 完整快照、删除语义与源契约
+
+- 每个 adapter 的 `collect()` 结果带 `kindStatus`/`completeKinds`/`errors`，区分 `complete`（有效且完整）、`partial`（有效但被截断/有限制）、`missing`（源路径不存在）、`error`（权限/损坏/读取失败）与 `unsupported`（未知源 schema）。`toObjects()` 仍返回对象数组以兼容旧调用。
+- 只有 `complete` 的 kind 才与本设备已提交的观测集合比较：本轮完整集合中消失的 key 会生成 `tombstone: true`、`rev.deleted: true`、`rev.baseHash` 指向旧版本的删除/失效对象并写入本设备命名空间；第二次无变化同步写入 0、不推进 manifest 水位。`partial`/`missing`/`error`/`unsupported` 只记可见错误，不推断删除、不覆盖旧对象，也不影响其它 adapter 产出。
+- 合并层按既有策略消费 tombstone：LWW/or-set/append-only 取更新修订的 tombstone（view 标 `deleted: true`、`value: null`）；device-scoped 移除该设备旧条目；CAS 把 tombstone 作为终态删除修订参与冲突记录；租约 OR-Set+TTL 跳过失效声明，全为 tombstone 时清空 `declarations`/`owner`。空有效源集合（例如 next 目录存在但无标记）会删除旧视图对象；源目录/DB 根本不存在则保持旧对象不猜测删除。
+- taskboard adapter 校验源 SQLite `PRAGMA user_version` 并声明支持范围（见 protocol 的 `TASKBOARD_SOURCE_SCHEMA`，当前 0–9，0 表示未写版本的旧库），同时核对已知表列；未知版本/未知列返回 `unsupported`/错误并保持 taskboard 旧对象不变（空表也不会触发整批删除）。租约按 `expires_at` 与构建时的 `now` 展示 `active`/`validity`（过期或缺失到期时间均不活跃）；同步层不回收、不写回任务板 DB。
+- `sync --dry-run` 只报告拟写入/拟删除数量，不落 tombstone、不改 manifest 水位、不改 views；`sync --json` 输出包含 `errors`、`adapter_status`、`deleted`/`deleted_keys`。新增 `rev.deleted` 为可选兼容字段，v1 对象信封与旧对象读取不变。
+
 ## 验证
 
 ```bash

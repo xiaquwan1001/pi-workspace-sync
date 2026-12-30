@@ -207,6 +207,30 @@ export function checkPath(rootDir, targetPath) {
   return { ok: false, reason: 'bad' };
 }
 
+// 目录扫描（区分不存在/不可读/非目录/symlink），供 adapter 判断采集完整性；不改既有 listDirSafe 行为。
+export function scanDir(dir) {
+  const target = String(dir ?? '');
+  if (!target) return { ok: false, reason: 'missing', entries: [] };
+  let st;
+  try {
+    st = fs.lstatSync(target);
+  } catch (err) {
+    const code = err && err.code;
+    const reason = (code === 'ENOENT' || code === 'ENOTDIR') ? 'missing'
+      : ((code === 'EACCES' || code === 'EPERM') ? 'denied' : 'unreadable');
+    return { ok: false, reason, error: String(code || err?.message || err), entries: [] };
+  }
+  if (st.isSymbolicLink()) return { ok: false, reason: 'symlink', error: 'symlink', entries: [] };
+  if (!st.isDirectory()) return { ok: false, reason: 'not-dir', error: 'not-directory', entries: [] };
+  try {
+    return { ok: true, reason: null, entries: fs.readdirSync(target, { withFileTypes: true }) };
+  } catch (err) {
+    const code = err && err.code;
+    const reason = (code === 'EACCES' || code === 'EPERM') ? 'denied' : 'unreadable';
+    return { ok: false, reason, error: String(code || err?.message || err), entries: [] };
+  }
+}
+
 export function listDirSafe(dir, { root = dir } = {}) {
   let entries;
   try {

@@ -6,8 +6,10 @@ import { assertSafeDeviceId, git, isDir, readJson } from '../util.mjs';
 import { DATA_REPO_WRITE_LOCK, journal, withLock } from '../locks.mjs';
 import { emptyObjects } from '../publish.mjs';
 import {
+  buildTombstone,
   objectPath,
   pruneEmptyObjects,
+  readDeviceObjects,
   readEpoch,
   writeEpoch,
   writeObjects,
@@ -73,16 +75,64 @@ async function collectObjectsWith({ adapters, sctx, args, cfgCtx, deviceId }) {
     objects: [],
     ran: [],
     adapterStats: {},
+    adapterStatus: {},
     skipped_big: 0,
     skipped_type: 0,
     redacted_fields: [],
+    errors: [],
+    kindStatus: {},
+    completeKinds: new Set(),
+  };
+
+  const recordLegacy = (res, ranIds, list) => {
+    result.objects.push(...list);
+    const ids = ranIds.length ? ranIds : ['fake'];
+    for (const id of ids) {
+      if (!result.ran.includes(id)) result.ran.push(id);
+      result.adapterStats[id] = { produced: list.length };
+      result.adapterStatus[id] = { status: 'legacy' };
+    }
+    result.skipped_big += Number(res?.skipped_big) || 0;
+    result.skipped_type += Number(res?.skipped_type) || 0;
+    result.redacted_fields.push(...(res?.redacted_fields || []));
   };
 
   const consume = (produced, ranId) => {
-    const list = Array.isArray(produced) ? produced : (produced?.objects || []);
+    if (Array.isArray(produced)) {
+      result.objects.push(...produced);
+      if (!result.ran.includes(ranId)) result.ran.push(ranId);
+      result.adapterStats[ranId] = { produced: produced.length };
+      result.adapterStatus[ranId] = { status: 'legacy' };
+      return;
+    }
+    const payload = produced && typeof produced === 'object' ? produced : {};
+    const list = Array.isArray(payload.objects) ? payload.objects : [];
     result.objects.push(...list);
-    result.ran.push(ranId);
-    result.adapterStats[ranId] = { produced: list.length };
+    if (!result.ran.includes(ranId)) result.ran.push(ranId);
+    const stats = { produced: list.length };
+    if (payload.status) stats.status = payload.status;
+    result.adapterStats[ranId] = stats;
+    if (payload.kindStatus && typeof payload.kindStatus === 'object') {
+      for (const [kind, st] of Object.entries(payload.kindStatus)) {
+        const entry = (st && typeof st === 'object') ? st : { status: String(st) };
+        result.kindStatus[kind] = entry;
+        if (entry.complete === true || entry.status === 'complete') result.completeKinds.add(kind);
+        else result.completeKinds.delete(kind);
+      }
+    } else if (Array.isArray(payload.completeKinds)) {
+      for (const kind of payload.completeKinds) result.completeKinds.add(kind);
+    }
+    if (Array.isArray(payload.errors)) result.errors.push(...payload.errors);
+    if (payload.adapterStatus && typeof payload.adapterStatus === 'object') {
+      result.adapterStatus[ranId] = payload.adapterStatus;
+    } else {
+      result.adapterStatus[ranId] = {
+        status: payload.status || (Array.isArray(payload.completeKinds) ? null : 'legacy'),
+      };
+    }
+    result.skipped_big += Number(payload.skipped_big) || 0;
+    result.skipped_type += Number(payload.skipped_type) || 0;
+    if (Array.isArray(payload.redacted_fields)) result.redacted_fields.push(...payload.redacted_fields);
   };
 
   if (adapters) {
@@ -90,34 +140,26 @@ async function collectObjectsWith({ adapters, sctx, args, cfgCtx, deviceId }) {
       const res = await adapters({ ...sctx, cfgCtx, args });
       if (Array.isArray(res)) {
         consume(res, 'fake');
+      } else if (res && typeof res === 'object' && Array.isArray(res.ran)
+        && !res.kindStatus && !Array.isArray(res.completeKinds)) {
+        recordLegacy(res, listOf(res.ran), Array.isArray(res.objects) ? res.objects : []);
       } else {
-        const list = res?.objects || [];
-        const ranIds = listOf(res?.ran);
-        result.objects.push(...list);
-        for (const id of (ranIds.length ? ranIds : ['fake'])) {
-          if (!result.ran.includes(id)) result.ran.push(id);
-          result.adapterStats[id] = { produced: list.length };
-        }
-        result.skipped_big += Number(res?.skipped_big) || 0;
-        result.skipped_type += Number(res?.skipped_type) || 0;
-        result.redacted_fields.push(...(res?.redacted_fields || []));
+        consume(res, 'fake');
       }
     } else if (Array.isArray(adapters)) {
       for (const adapter of adapters) {
         const id = adapter?.id || (typeof adapter === 'function' ? adapter.name || 'fake' : 'fake');
         if (typeof adapter === 'function') {
           consume(await adapter(sctx), id);
+        } else if (typeof adapter?.collect === 'function') {
+          consume(await adapter.collect(sctx), id);
         } else if (typeof adapter?.toObjects === 'function') {
           consume(await adapter.toObjects(sctx), id);
         }
       }
     } else if (typeof adapters.collectObjects === 'function') {
       const res = await adapters.collectObjects(sctx);
-      consume(res?.objects || [], 'fake');
-      result.ran = listOf(res?.ran).length ? listOf(res?.ran) : result.ran;
-      result.skipped_big += Number(res?.skipped_big) || 0;
-      result.skipped_type += Number(res?.skipped_type) || 0;
-      result.redacted_fields.push(...(res?.redacted_fields || []));
+      recordLegacy(res, listOf(res?.ran), Array.isArray(res?.objects) ? res.objects : []);
     }
     result.objects = filterObjectsByKind(result.objects, kindFilter);
     return result;
@@ -135,7 +177,9 @@ async function collectObjectsWith({ adapters, sctx, args, cfgCtx, deviceId }) {
       err.exitCode = EXIT.USAGE;
       throw err;
     }
-    const produced = await adapter.toObjects(sctx);
+    const produced = typeof adapter.collect === 'function'
+      ? await adapter.collect(sctx)
+      : await adapter.toObjects(sctx);
     consume(produced, id);
   }
   result.skipped_big = Number(sctx.stats.skipped_big) || 0;
@@ -330,6 +374,11 @@ export async function syncEngine({
       conflicts: [],
       pruned: [],
       git_empty_objects: [],
+      deleted: 0,
+      deleted_keys: [],
+      errors: [],
+      adapter_status: {},
+      complete_kinds: [],
       manifest: { seq: manifestPrev.seq, before: manifestPrev.seq, after: manifestPrev.seq },
       pull,
       push: { rc: 0, skipped: true, remotes: [] },
@@ -341,22 +390,55 @@ export async function syncEngine({
       return out;
     }
 
-    // 2) adapters → objects
+    // 2) adapters → objects（区分完整/部分/缺失/错误；只有完整源的 kind 才推断删除）
     let objects = [];
+    let collected = null;
     if (!pushOnly) {
       const sctx = adapterCtx(cfgCtx, deviceId, now instanceof Date ? now : new Date(nowMs));
-      const collected = await collectObjectsWith({ adapters, sctx, args, cfgCtx, deviceId });
+      collected = await collectObjectsWith({ adapters, sctx, args, cfgCtx, deviceId });
       objects = collected.objects;
       out.ran = collected.ran;
       out.skipped_big = collected.skipped_big;
       out.skipped_type = collected.skipped_type;
       out.redacted_fields = collected.redacted_fields;
+      out.errors = collected.errors;
+      out.adapter_status = collected.adapterStatus;
+      out.complete_kinds = [...collected.completeKinds].sort();
       out._adapterStats = collected.adapterStats;
     }
 
+    // 2b) 比较本设备已提交观测集合与当前完整集合，为消失的 key 生成 tombstone。
+    let tombstones = [];
+    if (!pushOnly && collected) {
+      const requestedKinds = listOf(args.kind ?? args.kinds);
+      const requestedSet = requestedKinds.length ? new Set(requestedKinds) : null;
+      const completeKinds = [...collected.completeKinds]
+        .filter((kind) => !requestedSet || requestedSet.has(kind));
+      if (completeKinds.length) {
+        const currentByKind = new Map();
+        for (const obj of objects) {
+          if (!obj || typeof obj !== 'object' || typeof obj.kind !== 'string' || typeof obj.key !== 'string') continue;
+          if (!currentByKind.has(obj.kind)) currentByKind.set(obj.kind, new Set());
+          currentByKind.get(obj.kind).add(obj.key);
+        }
+        const completeSet = new Set(completeKinds);
+        const prev = readDeviceObjects(repoRoot, deviceId, { kinds: completeKinds });
+        const prevLive = prev.objects.filter((obj) => obj.tombstone !== true && obj.rev?.deleted !== true);
+        for (const oldObj of prevLive) {
+          if (!completeSet.has(oldObj.kind)) continue;
+          const current = currentByKind.get(oldObj.kind) || new Set();
+          if (current.has(oldObj.key)) continue;
+          tombstones.push(buildTombstone(oldObj, { deviceId, at: nowIso, reason: 'source-removed' }));
+        }
+      }
+    }
+    const objectsToWrite = tombstones.length ? [...objects, ...tombstones] : objects;
+    out.deleted = tombstones.length;
+    out.deleted_keys = tombstones.map((obj) => ({ kind: obj.kind, key: obj.key }));
+
     const maxBytes = Math.max(1, Number(cfg.sync?.objects_max_kb) || 256) * 1024;
     if (dryRun) {
-      const plan = planObjectWrites(repoRoot, deviceId, objects, maxBytes);
+      const plan = planObjectWrites(repoRoot, deviceId, objectsToWrite, maxBytes);
       out.written = plan.wouldWrite;
       out.unchanged = plan.unchanged;
       out.invalid = plan.invalid;
@@ -365,7 +447,7 @@ export async function syncEngine({
     } else if (!pushOnly) {
       out.pruned = pruneEmptyObjects(repoRoot);
       out.git_empty_objects = gitRepo ? emptyObjects(repoRoot) : [];
-      const wr = writeObjects(repoRoot, deviceId, objects, { maxBytes });
+      const wr = writeObjects(repoRoot, deviceId, objectsToWrite, { maxBytes });
       out.written = wr.written;
       out.unchanged = wr.unchanged;
       out.invalid = wr.invalid;

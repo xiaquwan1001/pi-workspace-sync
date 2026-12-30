@@ -43,6 +43,19 @@ export const KINDS = Object.freeze({
   }),
 });
 
+// 源契约：taskboard SQLite schema 版本（只读适配层声明支持范围，不迁移、不回收）。
+export const TASKBOARD_SOURCE_SCHEMA = Object.freeze({
+  id: 'pi-taskboard',
+  latestVersion: 9,
+  // 0 表示未写 user_version 的旧库（与 taskboard 的迁移兼容范围一致，仅按已知列读取）。
+  supportedVersions: Object.freeze([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+});
+
+// tombstone / 失效对象判定：v1 对象已带 tombstone 字段；rev.deleted 为兼容扩展（旧对象缺省按 false）。
+export function isTombstoneObject(obj) {
+  return Boolean(obj && typeof obj === 'object' && (obj.tombstone === true || obj.rev?.deleted === true));
+}
+
 // 出口脱敏：这些字段名（递归、大小写不敏感）不允许出现在对象 value 里。
 export const REDACT_DENY_KEYS = Object.freeze([
   'pid', 'procStart', 'proc_start', 'ownerPid', 'owner_pid', 'bootId', 'boot', 'startTicks',
