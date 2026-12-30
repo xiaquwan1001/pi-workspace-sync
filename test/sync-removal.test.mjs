@@ -8,6 +8,7 @@ import path from 'node:path';
 import { makeEnvelope } from '../src/protocol/index.mjs';
 import { collectObjects } from '../src/adapters/index.mjs';
 import autoNext from '../src/adapters/adapters/auto-next.mjs';
+import handoffPointer from '../src/adapters/adapters/handoff-pointer.mjs';
 import * as taskboardModule from '../src/adapters/adapters/taskboard.mjs';
 const taskboard = taskboardModule.default || taskboardModule;
 const SUPPORTED_SCHEMA_VERSIONS = taskboardModule.SUPPORTED_SCHEMA_VERSIONS;
@@ -381,6 +382,128 @@ test('源文件损坏/权限/超限/截断只标记不完整，不删除旧对�
         fs.rmSync(permDirRoot, { recursive: true, force: true });
       }
     }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('taskboard 缺键列的空表不触发同库删除；旧版仅含键列的空表仍是完整快照', { skip: !hasSqlite }, async () => {
+  const root = tmpRoot('required-columns');
+  try {
+    const a = makeCfg(root, 'dev-a');
+    const dbPath = path.join(a.agentDir, 'state', 'taskboard', 'board.db');
+    const sync = () => syncEngine({ cfgCtx: a.cfgCtx, noNet: true });
+    createBoardDb(dbPath, { version: 9 });
+    withDb(dbPath, (db) => {
+      insertTask(db, { id: 'old' });
+      insertLease(db, { task_id: 'old' });
+      insertDep(db, 'old', 'other');
+    });
+    assert.equal((await sync()).written, 3);
+    const before = readAllObjects(a.repo).objects;
+    withDb(dbPath, (db) => db.exec(`
+      DROP TABLE tasks; CREATE TABLE tasks (id TEXT);
+      DROP TABLE leases; CREATE TABLE leases (task_id TEXT);
+      DELETE FROM task_deps;
+    `));
+    for (const [table, badColumns, goodColumns, kind] of [
+      ['tasks', 'title TEXT', 'id TEXT', 'taskboard.task'],
+      ['leases', 'owner TEXT', 'task_id TEXT', 'taskboard.lease'],
+      ['task_deps', 'task_id TEXT', 'task_id TEXT, depends_on TEXT', 'taskboard.dep'],
+      ['task_deps', 'depends_on TEXT', 'task_id TEXT, depends_on TEXT', 'taskboard.dep'],
+    ]) {
+      const replaceTable = (columns) => withDb(dbPath, (db) => db.exec(`DROP TABLE ${table}; CREATE TABLE ${table} (${columns})`));
+      replaceTable(badColumns);
+      const bad = await sync();
+      assert.equal(bad.deleted, 0, `${table} (${badColumns}) must not infer deletions`);
+      assert.equal(bad.adapter_status.taskboard.status, 'error');
+      assert.ok(bad.errors.some((e) => e.kind === kind && e.reason === 'missing-columns'));
+      assert.ok(taskboard.kinds.every((k) => !bad.complete_kinds.includes(k)));
+      assert.deepEqual(readAllObjects(a.repo).objects, before);
+      replaceTable(goodColumns);
+    }
+    withDb(dbPath, (db) => db.exec('PRAGMA user_version = 0'));
+    const empty = await sync();
+    assert.equal(empty.adapter_status.taskboard.status, 'complete');
+    assert.equal(empty.deleted, 3);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('taskboard 坏行键报告 partial，合法行仍可采集', { skip: !hasSqlite }, async () => {
+  const root = tmpRoot('required-row-keys');
+  try {
+    const dbPath = path.join(root, 'board.db');
+    createBoardDb(dbPath);
+    withDb(dbPath, (db) => db.exec(`
+      INSERT INTO tasks (id) VALUES ('ok'), (NULL);
+      INSERT INTO leases (task_id) VALUES (' ');
+      INSERT INTO task_deps VALUES ('ok', ''), (NULL, 'ok');
+    `));
+    const result = await taskboard.collect({ roots: { home: root, taskboardDb: dbPath } });
+    assert.deepEqual(result.objects.map((o) => o.key), ['ok']);
+    assert.deepEqual(result.completeKinds, []);
+    for (const kind of taskboard.kinds) {
+      assert.equal(result.kindStatus[kind].status, 'partial');
+      assert.ok(result.errors.some((e) => e.kind === kind && e.reason === 'missing-row-key'));
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('handoff.link 坏项不删旧键，partial 仍更新合法子集，完整空集合才删除', async () => {
+  const root = tmpRoot('partial-links');
+  try {
+    const a = makeCfg(root, 'dev-a');
+    const file = path.join(a.home, '.config', 'pi-hub', 'handoffs.json');
+    const sync = () => syncEngine({ cfgCtx: a.cfgCtx, noNet: true });
+    fs.mkdirSync(path.join(a.agentDir, 'state', 'agent-handoff'), { recursive: true });
+    writeJson(file, { links: { old: { parentId: 'p1' }, broken: { parentId: 'p1' }, keep: { parentId: 'p1' } } });
+    assert.equal((await sync()).written, 3);
+
+    writeJson(file, { links: { broken: null, keep: { parentId: 'p2' }, added: { parentId: 'p3' } } });
+    writeJson(path.join(a.agentDir, 'agent-handoff.json'), { kickoffMode: 'pointer' });
+    const partial = await sync();
+    assert.equal(partial.deleted, 0);
+    assert.equal(partial.adapter_status['handoff-pointer'].status, 'partial');
+    assert.ok(partial.errors.some((e) => e.kind === 'handoff.link' && e.reason === 'invalid-link'));
+    assert.ok(!partial.complete_kinds.includes('handoff.link'));
+    assert.ok(partial.complete_kinds.includes('handoff.pointer'));
+    assert.equal(readDevView(a, 'handoff.pointer', 'last').value.kickoffMode, 'pointer');
+    for (const [key, parent] of [['old', 'p1'], ['broken', 'p1'], ['keep', 'p2'], ['added', 'p3']]) {
+      assert.equal(readDevView(a, 'handoff.link', key).value.parentId, parent);
+    }
+
+    writeJson(file, { links: [] });
+    const empty = await sync();
+    assert.equal(empty.deleted, 4);
+    assert.ok(empty.complete_kinds.includes('handoff.link'));
+    assertNoActiveView(readDevView(a, 'handoff.link', 'old'), 'old link');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('handoff.link 字典/数组都要求对象和稳定键，不以下标代替缺失键', async () => {
+  const root = tmpRoot('link-keys');
+  try {
+    const collect = (links) => {
+      writeJson(path.join(root, 'handoffs.json'), { links });
+      return handoffPointer.collect({ roots: { home: root, piHubDir: root } });
+    };
+    for (const links of [{ bad: null }, { bad: [] }, { bad: false }, { '': {} }, { ' ': {} },
+      [null], [{ parentId: 'p' }], [{ id: '' }], [{ linkId: {} }]]) {
+      const result = await collect(links);
+      assert.equal(result.kindStatus['handoff.link'].status, 'partial', JSON.stringify(links));
+      assert.ok(result.errors.some((e) => e.kind === 'handoff.link'));
+      assert.deepEqual(result.objects, []);
+    }
+    const valid = await collect([{ id: 'a', parentId: 'p' }, { linkId: 'b', parentId: 'p' }]);
+    assert.ok(valid.completeKinds.includes('handoff.link'));
+    assert.deepEqual(valid.objects.map((o) => o.key), ['a', 'b']);
+    assert.ok((await collect({})).completeKinds.includes('handoff.link'));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

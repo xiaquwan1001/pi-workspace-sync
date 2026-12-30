@@ -151,7 +151,8 @@ export async function collect(ctx = {}) {
           const links = handoffs.links;
           let pairs = [];
           if (Array.isArray(links)) {
-            pairs = links.map((item, index) => [String(item?.id ?? item?.linkId ?? index), item]);
+            // 数组下标不是稳定的 linkId，缺键时不能用它替代。
+            pairs = links.map((item) => [item?.id ?? item?.linkId, item]);
           } else if (links && typeof links === 'object') {
             pairs = Object.entries(links);
           } else if (links !== undefined) {
@@ -163,10 +164,15 @@ export async function collect(ctx = {}) {
           }
           const cap = Math.max(1, Math.floor(Number(limits.handoffLinksCap) || 1000));
           if (pairs.length > cap) problems.push({ name: '*', reason: 'cap-truncated' });
+          let invalidLinks = 0;
           for (const [linkId, link] of pairs.slice(0, cap)) {
-            if (!link || typeof link !== 'object' || Array.isArray(link)) continue;
+            const validKey = Number.isSafeInteger(linkId) || (typeof linkId === 'string' && linkId.trim() !== '');
+            if (!link || typeof link !== 'object' || Array.isArray(link) || !validKey) {
+              noteType(ctx);
+              invalidLinks += 1;
+              continue;
+            }
             const key = String(linkId);
-            if (!key) continue;
             const value = {
               parentId: link.parentId ?? null,
               parentRelation: link.parentRelation ?? null,
@@ -186,6 +192,10 @@ export async function collect(ctx = {}) {
               continue;
             }
             objects.push(obj);
+          }
+          if (invalidLinks) {
+            problems.push({ name: 'links', reason: 'invalid-link' });
+            errors.push(collectionError(id, kind, 'invalid-link', `handoffs.json: ${invalidLinks} invalid link objects or keys`));
           }
           statuses[kind] = problems.length
             ? kindStatus(COLLECTION_STATUS.PARTIAL, { reasons: problems.map((p) => p.reason) })

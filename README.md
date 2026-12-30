@@ -54,10 +54,11 @@ pws selftest                              # 本地夹具自检（无网络）
 
 ## 完整快照、删除语义与源契约
 
-- 每个 adapter 的 `collect()` 结果带 `kindStatus`/`completeKinds`/`errors`，区分 `complete`（有效且完整）、`partial`（有效但被截断/有限制）、`missing`（源路径不存在）、`error`（权限/损坏/读取失败）与 `unsupported`（未知源 schema）。`toObjects()` 仍返回对象数组以兼容旧调用。
-- 只有 `complete` 的 kind 才与本设备已提交的观测集合比较：本轮完整集合中消失的 key 会生成 `tombstone: true`、`rev.deleted: true`、`rev.baseHash` 指向旧版本的删除/失效对象并写入本设备命名空间；第二次无变化同步写入 0、不推进 manifest 水位。`partial`/`missing`/`error`/`unsupported` 只记可见错误，不推断删除、不覆盖旧对象，也不影响其它 adapter 产出。
+- 每个 adapter 的 `collect()` 结果带 `kindStatus`/`completeKinds`/`errors`，区分 `complete`（有效且完整）、`partial`（截断、受限或有坏记录）、`missing`（源路径不存在）、`error`（权限/损坏/读取失败）与 `unsupported`（未知源 schema）。`toObjects()` 仍返回对象数组以兼容旧调用。
+- 只有 `complete` 的 kind 才与本设备已提交的观测集合比较：本轮完整集合中消失的 key 会生成 `tombstone: true`、`rev.deleted: true`、`rev.baseHash` 指向旧版本的删除/失效对象并写入本设备命名空间；第二次无变化同步写入 0、不推进 manifest 水位。非完整的 kind 不推断删除，也不阻塞其它完整来源。
+- `partial` 仍按正常增量规则写入本轮采到的合法对象，包括同键更新；未采到或跳过的旧键保持原样。例如 `handoffs.json` 的 `links` 中 A 有更新、B 为 `null`、C 不见了，则更新 A，报告坏项并保留 B、C。字典用非空键，数组项须有 `id` 或 `linkId`，不用下标造键；完整的 `{}` 或 `[]` 才表示链接集合为空。
 - 合并层按既有策略消费 tombstone：LWW/or-set/append-only 取更新修订的 tombstone（view 标 `deleted: true`、`value: null`）；device-scoped 移除该设备旧条目；CAS 把 tombstone 作为终态删除修订参与冲突记录；租约 OR-Set+TTL 跳过失效声明，全为 tombstone 时清空 `declarations`/`owner`。空有效源集合（例如 next 目录存在但无标记）会删除旧视图对象；源目录/DB 根本不存在则保持旧对象不猜测删除。
-- taskboard adapter 校验源 SQLite `PRAGMA user_version` 并声明支持范围（见 protocol 的 `TASKBOARD_SOURCE_SCHEMA`，当前 0–9，0 表示未写版本的旧库），同时核对已知表列；未知版本/未知列返回 `unsupported`/错误并保持 taskboard 旧对象不变（空表也不会触发整批删除）。租约按 `expires_at` 与构建时的 `now` 展示 `active`/`validity`（过期或缺失到期时间均不活跃）；同步层不回收、不写回任务板 DB。
+- taskboard adapter 校验源 SQLite `PRAGMA user_version` 并声明支持范围（见 protocol 的 `TASKBOARD_SOURCE_SCHEMA`，当前 0–9，0 表示未写版本的旧库），同时核对已知列。即使是空表也必须有键列 `tasks.id`、`leases.task_id`、`task_deps.task_id` 和 `task_deps.depends_on`，不要求旧库具备所有可选列。未知版本返回 `unsupported`；缺表、缺键列或出现未知列时对应表报错，同库其它表按 `partial` 处理，三个 kind 都不推断删除。租约按 `expires_at` 与构建时的 `now` 展示 `active`/`validity`（过期或缺失到期时间均不活跃）；同步层不回收、不写回任务板 DB。
 - `sync --dry-run` 只报告拟写入/拟删除数量，不落 tombstone、不改 manifest 水位、不改 views；`sync --json` 输出包含 `errors`、`adapter_status`、`deleted`/`deleted_keys`（以及 `views_dir` 指向本机视图目录）。新增 `rev.deleted` 为可选兼容字段，v1 对象信封与旧对象读取不变。
 
 ## 验证

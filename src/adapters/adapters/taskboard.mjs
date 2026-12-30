@@ -53,9 +53,9 @@ const KNOWN_LEASE_COLUMNS = new Set([...LEASE_COLUMNS, 'token', 'pid', 'proc_sta
 const KNOWN_DEP_COLUMNS = new Set(['task_id', 'depends_on']);
 
 const TABLE_SPECS = Object.freeze([
-  { kind: 'taskboard.task', table: 'tasks', known: KNOWN_TASK_COLUMNS },
-  { kind: 'taskboard.lease', table: 'leases', known: KNOWN_LEASE_COLUMNS },
-  { kind: 'taskboard.dep', table: 'task_deps', known: KNOWN_DEP_COLUMNS },
+  { kind: 'taskboard.task', table: 'tasks', known: KNOWN_TASK_COLUMNS, required: ['id'] },
+  { kind: 'taskboard.lease', table: 'leases', known: KNOWN_LEASE_COLUMNS, required: ['task_id'] },
+  { kind: 'taskboard.dep', table: 'task_deps', known: KNOWN_DEP_COLUMNS, required: ['task_id', 'depends_on'] },
 ]);
 
 function pickTaskValue(row, truncatedFields) {
@@ -96,12 +96,17 @@ export async function listLocal(ctx = {}) {
   }];
 }
 
-async function tableInfo(dbPath, table, knownColumns) {
+async function tableInfo(dbPath, { table, known, required }) {
   const res = await querySqliteReadOnly(dbPath, `PRAGMA table_info(${table})`);
   if (!res.ok) return { ok: false, reason: 'query-error', error: res.error || 'query failed' };
   const cols = res.rows.map((row) => String(row?.name ?? '')).filter(Boolean);
   if (!cols.length) return { ok: false, reason: 'missing-table', error: `missing table: ${table}` };
-  const unknown = cols.filter((col) => !knownColumns.has(col));
+  // 空表也要能确定对象键；旧库允许缺少非键列。
+  const missing = required.filter((col) => !cols.includes(col));
+  if (missing.length) {
+    return { ok: false, reason: 'missing-columns', error: `missing columns in ${table}: ${missing.join(', ')}` };
+  }
+  const unknown = cols.filter((col) => !known.has(col));
   if (unknown.length) {
     return { ok: false, reason: 'unknown-columns', error: `unknown columns in ${table}: ${unknown.join(', ')}` };
   }
@@ -153,7 +158,7 @@ export async function collect(ctx = {}) {
   const tableRows = {};
   let tableFailure = false;
   for (const spec of TABLE_SPECS) {
-    const info = await tableInfo(dbPath, spec.table, spec.known);
+    const info = await tableInfo(dbPath, spec);
     if (!info.ok) {
       tableFailure = true;
       noteType(ctx);
@@ -174,23 +179,28 @@ export async function collect(ctx = {}) {
       statuses[spec.kind] = kindStatus(COLLECTION_STATUS.ERROR, { reason: 'query-error' });
       continue;
     }
-    const truncated = res.rows.length >= rowCap;
-    if (truncated) {
+    const problems = [];
+    if (res.rows.length >= rowCap) {
+      problems.push('row-cap-truncated');
       errors.push(collectionError(id, spec.kind, 'row-cap-truncated', `${spec.table}: row cap ${rowCap} reached`));
     }
-    tableRows[spec.kind] = { rows: res.rows, truncated };
+    const rows = res.rows.filter((row) => spec.required.every((col) => {
+      const key = row?.[col];
+      return Number.isSafeInteger(key) || (typeof key === 'string' && key.trim() !== '');
+    }));
+    const skipped = res.rows.length - rows.length;
+    if (skipped) {
+      problems.push('missing-row-key');
+      errors.push(collectionError(id, spec.kind, 'missing-row-key', `${spec.table}: ${skipped} rows without a valid key`));
+    }
+    tableRows[spec.kind] = { rows, problems };
   }
 
   const taskCwdById = new Map();
   const taskData = tableRows['taskboard.task'];
   if (taskData) {
-    const problems = [];
-    if (taskData.truncated) problems.push('row-cap-truncated');
-    for (const row of taskData.rows) {
-      if (!row || row.id === undefined || row.id === null) {
-        problems.push('missing-row-key');
-        continue;
-      }
+    const { rows, problems } = taskData;
+    for (const row of rows) {
       const taskId = String(row.id);
       const cwd = row.cwd ? String(row.cwd) : '';
       taskCwdById.set(taskId, cwd);
@@ -219,13 +229,8 @@ export async function collect(ctx = {}) {
 
   const leaseData = tableRows['taskboard.lease'];
   if (leaseData) {
-    const problems = [];
-    if (leaseData.truncated) problems.push('row-cap-truncated');
-    for (const row of leaseData.rows) {
-      if (!row || row.task_id === undefined || row.task_id === null) {
-        problems.push('missing-row-key');
-        continue;
-      }
+    const { rows, problems } = leaseData;
+    for (const row of rows) {
       const key = String(row.task_id);
       const cwd = taskCwdById.get(key) || '';
       const project = cwd ? path.basename(cwd) : null;
@@ -258,15 +263,9 @@ export async function collect(ctx = {}) {
 
   const depData = tableRows['taskboard.dep'];
   if (depData) {
-    const problems = [];
-    if (depData.truncated) problems.push('row-cap-truncated');
+    const { rows, problems } = depData;
     const seen = new Set();
-    for (const row of depData.rows) {
-      if (!row || row.task_id === undefined || row.task_id === null
-        || row.depends_on === undefined || row.depends_on === null) {
-        problems.push('missing-row-key');
-        continue;
-      }
+    for (const row of rows) {
       const taskId = String(row.task_id);
       const dependsOn = String(row.depends_on);
       const key = `${taskId}__${dependsOn}`;
