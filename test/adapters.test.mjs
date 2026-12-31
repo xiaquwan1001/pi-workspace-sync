@@ -29,7 +29,7 @@ const FAKE = {
 };
 
 const TASK_COLUMNS = [
-  'id', 'board', 'cwd', 'title', 'spec', 'spec_path', 'role', 'state', 'priority', 'seq',
+  'id', 'board', 'cwd', 'title', 'spec', 'spec_path', 'model', 'role', 'state', 'priority', 'seq',
   'progress', 'max_attempts', 'attempt', 'last_token', 'version', 'idem_key', 'created_by',
   'created_at', 'updated_at', 'finished_at', 'result_summary', 'result_json', 'last_error',
   'needs', 'queue_reason', 'locks_json', 'level', 'due_at', 'expires_at', 'progress_note',
@@ -61,7 +61,7 @@ function createTaskboardDb(dbPath) {
     db.exec(`
       CREATE TABLE tasks (
         id TEXT PRIMARY KEY, board TEXT, cwd TEXT, title TEXT, spec TEXT, spec_path TEXT,
-        role TEXT, state TEXT, priority INTEGER, seq INTEGER, progress INTEGER,
+        model TEXT, role TEXT, state TEXT, priority INTEGER, seq INTEGER, progress INTEGER,
         max_attempts INTEGER, attempt INTEGER, last_token TEXT, version INTEGER, idem_key TEXT,
         created_by TEXT, created_at TEXT, updated_at TEXT, finished_at TEXT,
         result_summary TEXT, result_json TEXT, last_error TEXT, needs TEXT, queue_reason TEXT,
@@ -82,6 +82,7 @@ function createTaskboardDb(dbPath) {
       title: 'fixture task one',
       spec: 'S'.repeat(3000),
       spec_path: '/work/proj-alpha/spec.md',
+      model: 'provider/model-a',
       role: 'coder',
       state: 'queued',
       priority: 1,
@@ -132,6 +133,7 @@ function createTaskboardDb(dbPath) {
       task_id: 't-20261222-aaaaaa',
       depends_on: 't-20261222-bbbbbb',
     });
+    db.exec('PRAGMA user_version = 11');
   } finally {
     db.close();
   }
@@ -530,6 +532,7 @@ test('taskboard exports tasks/leases/deps read-only with truncation and redactio
   assert.equal('last_token' in task1.value, false);
   assert.equal('spec_path' in task1.value, false);
   assert.equal(task1.value.version, 2);
+  assert.equal(task1.value.model, 'provider/model-a');
   for (const field of ['spec', 'result_summary', 'last_error', 'acceptance', 'checkpoints_json']) {
     assert.ok(task1.value.truncatedFields.includes(field), `expected truncatedFields to include ${field}`);
   }

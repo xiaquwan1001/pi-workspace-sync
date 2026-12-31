@@ -22,7 +22,7 @@ export const TASKBOARD_SCHEMA_VERSION = TASKBOARD_SOURCE_SCHEMA.latestVersion;
 export const SUPPORTED_SCHEMA_VERSIONS = TASKBOARD_SOURCE_SCHEMA.supportedVersions;
 
 const TASK_COLUMNS = [
-  'id', 'board', 'cwd', 'title', 'spec', 'role', 'state', 'priority', 'seq', 'progress',
+  'id', 'board', 'cwd', 'title', 'spec', 'model', 'role', 'state', 'priority', 'seq', 'progress',
   'max_attempts', 'attempt', 'version', 'idem_key', 'created_by', 'created_at', 'updated_at',
   'finished_at', 'result_summary', 'result_json', 'last_error', 'needs', 'queue_reason',
   'locks_json', 'level', 'due_at', 'expires_at', 'progress_note', 'archived_at', 'acceptance',

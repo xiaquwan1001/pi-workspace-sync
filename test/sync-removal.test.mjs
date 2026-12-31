@@ -104,13 +104,14 @@ const TASK_DDL = `
   CREATE TABLE task_deps (task_id TEXT, depends_on TEXT, PRIMARY KEY (task_id, depends_on));
 `;
 
-function createBoardDb(dbPath, { version = 10 } = {}) {
+function createBoardDb(dbPath, { version = 11 } = {}) {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   try {
     db.exec(TASK_DDL);
+    if (version >= 11) db.exec('ALTER TABLE tasks ADD COLUMN model TEXT');
     // v10 adds a private outbox, not another synchronized object kind.
-    if (version === 10) db.exec("CREATE TABLE callback_outbox (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO callback_outbox VALUES (1, 'outbox-only')");
+    if (version >= 10) db.exec("CREATE TABLE callback_outbox (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO callback_outbox VALUES (1, 'outbox-only')");
     db.exec(`PRAGMA user_version = ${version}`);
   } finally {
     db.close();
@@ -523,9 +524,10 @@ test('handoff.link 字典/数组都要求对象和稳定键，不以下标代替
 test('taskboard schema 版本声明/未知版本保持旧对象且空结果不批量删除；损坏 DB 不删除', { skip: !hasSqlite }, async () => {
   const root = tmpRoot('schema');
   try {
-    assert.equal(TASKBOARD_SCHEMA_VERSION, 10);
+    assert.equal(TASKBOARD_SCHEMA_VERSION, 11);
+    assert.ok(SUPPORTED_SCHEMA_VERSIONS.includes(11));
+    assert.equal(SUPPORTED_SCHEMA_VERSIONS.includes(12), false);
     assert.ok(SUPPORTED_SCHEMA_VERSIONS.includes(10));
-    assert.equal(SUPPORTED_SCHEMA_VERSIONS.includes(11), false);
     assert.ok(Array.isArray(SUPPORTED_SCHEMA_VERSIONS));
     assert.ok(SUPPORTED_SCHEMA_VERSIONS.includes(9));
     assert.ok(SUPPORTED_SCHEMA_VERSIONS.includes(0));
@@ -584,6 +586,33 @@ test('taskboard schema 版本声明/未知版本保持旧对象且空结果不�
     assert.ok(corrupt.errors.some((e) => e.adapter === 'taskboard'), 'corrupt DB must report visible error');
     assert.equal(sha256File(dbPath), corruptHash);
     assert.equal(readDevView(a, 'taskboard.task', 't-old').value.title, 'old task');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('taskboard v11 只读采集 tasks.model，不采集回调发件箱且不改写 DB', { skip: !hasSqlite }, async () => {
+  const root = tmpRoot('schema-v11');
+  try {
+    const a = makeCfg(root, 'dev-a');
+    const dbPath = path.join(a.agentDir, 'state', 'taskboard', 'board.db');
+    createBoardDb(dbPath, { version: 11 });
+    withDb(dbPath, (db) => {
+      insertTask(db, { id: 't-v11', title: 'v11 task', version: 1 });
+      db.prepare('UPDATE tasks SET model = ? WHERE id = ?').run('provider/model-x', 't-v11');
+      insertLease(db, { task_id: 't-v11' });
+      insertDep(db, 't-v11', 't-other');
+    });
+    const dbHashBefore = sha256File(dbPath);
+    const synced = await syncEngine({ cfgCtx: a.cfgCtx, noNet: true, now: new Date('2026-01-02T00:00:00.000Z') });
+    assert.equal(synced.rc, 0);
+    assert.equal(synced.adapter_status.taskboard.status, 'complete');
+    assert.equal(synced.deleted, 0);
+    assert.equal(sha256File(dbPath), dbHashBefore, 'pws must not touch the source DB');
+    assert.doesNotMatch(JSON.stringify(readAllObjects(a.repo).objects), /outbox-only|lease-token-/);
+    const task = readAllObjects(a.repo).objects.find((o) => o.kind === 'taskboard.task' && o.key === 't-v11');
+    assert.equal(task.value.model, 'provider/model-x');
+    assert.equal(readDevView(a, 'taskboard.task', 't-v11').value.model, 'provider/model-x');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
