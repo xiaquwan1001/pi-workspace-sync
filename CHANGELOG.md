@@ -2,7 +2,10 @@
 
 版本号与 `package.json` 同步；发布点对应 git tag `v<version>`。四包时代（`pi-workspace-sync-*@0.3.x`）的迁移说明见 `docs/` 与本仓历史提交。
 
-## 0.5.0 — 2026-12-30
+## 0.5.0 — 2026-12-31
+
+- 只读支持任务板 v10，忽略回调发件箱。未知版本、未知列或缺键列不据此推断删除。
+- 只有完整快照才生成删除记录；派生视图留在本机，远端拉取失败时中止同步。
 
 - **破坏性**：移除 `src/core/util.mjs` 中无调用方的死代码 `clip` / `mdCell` / `textOfContent`；`core.util` 命名空间导出随之变窄。在用版本为 `src/adapters/lib/scan.mjs` 的 `clipText` / `mdCell` 与 `pi-session-jsonl#textOfContent`，语义保持不变。
 

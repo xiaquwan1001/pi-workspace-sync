@@ -46,9 +46,9 @@ export const KINDS = Object.freeze({
 // 源契约：taskboard SQLite schema 版本（只读适配层声明支持范围，不迁移、不回收）。
 export const TASKBOARD_SOURCE_SCHEMA = Object.freeze({
   id: 'pi-taskboard',
-  latestVersion: 9,
+  latestVersion: 10,
   // 0 表示未写 user_version 的旧库（与 taskboard 的迁移兼容范围一致，仅按已知列读取）。
-  supportedVersions: Object.freeze([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+  supportedVersions: Object.freeze([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
 });
 
 // tombstone / 失效对象判定：v1 对象已带 tombstone 字段；rev.deleted 为兼容扩展（旧对象缺省按 false）。

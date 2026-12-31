@@ -104,11 +104,13 @@ const TASK_DDL = `
   CREATE TABLE task_deps (task_id TEXT, depends_on TEXT, PRIMARY KEY (task_id, depends_on));
 `;
 
-function createBoardDb(dbPath, { version = 9 } = {}) {
+function createBoardDb(dbPath, { version = 10 } = {}) {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   try {
     db.exec(TASK_DDL);
+    // v10 adds a private outbox, not another synchronized object kind.
+    if (version === 10) db.exec("CREATE TABLE callback_outbox (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO callback_outbox VALUES (1, 'outbox-only')");
     db.exec(`PRAGMA user_version = ${version}`);
   } finally {
     db.close();
@@ -402,6 +404,15 @@ test('taskboard 缺键列的空表不触发同库删除；旧版仅含键列的�
     assert.equal((await sync()).written, 3);
     const before = readAllObjects(a.repo).objects;
     withDb(dbPath, (db) => db.exec(`
+      PRAGMA user_version = 10;
+      DELETE FROM leases; DELETE FROM task_deps; DELETE FROM tasks;
+      ALTER TABLE tasks ADD COLUMN unexpected TEXT;
+    `));
+    const drift = await sync();
+    assert.equal(drift.deleted, 0);
+    assert.ok(drift.errors.some(e => e.reason === 'unknown-columns'));
+    assert.deepEqual(readAllObjects(a.repo).objects, before);
+    withDb(dbPath, (db) => db.exec(`
       DROP TABLE tasks; CREATE TABLE tasks (id TEXT);
       DROP TABLE leases; CREATE TABLE leases (task_id TEXT);
       DELETE FROM task_deps;
@@ -512,7 +523,9 @@ test('handoff.link 字典/数组都要求对象和稳定键，不以下标代替
 test('taskboard schema 版本声明/未知版本保持旧对象且空结果不批量删除；损坏 DB 不删除', { skip: !hasSqlite }, async () => {
   const root = tmpRoot('schema');
   try {
-    assert.equal(TASKBOARD_SCHEMA_VERSION, 9);
+    assert.equal(TASKBOARD_SCHEMA_VERSION, 10);
+    assert.ok(SUPPORTED_SCHEMA_VERSIONS.includes(10));
+    assert.equal(SUPPORTED_SCHEMA_VERSIONS.includes(11), false);
     assert.ok(Array.isArray(SUPPORTED_SCHEMA_VERSIONS));
     assert.ok(SUPPORTED_SCHEMA_VERSIONS.includes(9));
     assert.ok(SUPPORTED_SCHEMA_VERSIONS.includes(0));
@@ -520,19 +533,22 @@ test('taskboard schema 版本声明/未知版本保持旧对象且空结果不�
 
     const a = makeCfg(root, 'dev-a');
     const dbPath = path.join(a.agentDir, 'state', 'taskboard', 'board.db');
-    createBoardDb(dbPath, { version: 9 });
+    createBoardDb(dbPath, { version: 10 });
     withDb(dbPath, (db) => {
       insertTask(db, { id: 't-old', title: 'old task', state: 'doing', version: 1 });
       insertLease(db, { task_id: 't-old' });
       insertDep(db, 't-old', 't-other');
     });
+    const dbHashBefore = sha256File(dbPath);
     const first = await syncEngine({ cfgCtx: a.cfgCtx, noNet: true, now: new Date('2026-01-02T00:00:00.000Z') });
     assert.equal(first.rc, 0);
+    assert.equal(first.adapter_status.taskboard.status, 'complete');
+    assert.equal(sha256File(dbPath), dbHashBefore);
+    assert.doesNotMatch(JSON.stringify(readAllObjects(a.repo).objects), /outbox-only|lease-token-/);
     assert.equal(readDevView(a, 'taskboard.task', 't-old').value.title, 'old task');
     assert.equal(readDevView(a, 'taskboard.lease', 't-old').value.declarations.length, 1);
     assert.equal(readDevView(a, 'taskboard.dep', 't-old__t-other').value.task_id, 't-old');
     const oldTaskObj = readAllObjects(a.repo).objects.find((o) => o.kind === 'taskboard.task' && o.key === 't-old');
-    const dbHashBefore = sha256File(dbPath);
 
     // 未知更高版本 + 空表：明确报错、不批量删除既有 taskboard 对象
     withDb(dbPath, (db) => {
@@ -568,8 +584,6 @@ test('taskboard schema 版本声明/未知版本保持旧对象且空结果不�
     assert.ok(corrupt.errors.some((e) => e.adapter === 'taskboard'), 'corrupt DB must report visible error');
     assert.equal(sha256File(dbPath), corruptHash);
     assert.equal(readDevView(a, 'taskboard.task', 't-old').value.title, 'old task');
-    // 清理未使用变量引用
-    assert.ok(dbHashBefore);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
