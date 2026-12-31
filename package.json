@@ -6,11 +6,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/xiaquwan1001/pi-workspace-sync.git"
+    "url": "git+https://github.com/xuqianhui1001/pi-workspace-sync.git"
   },
-  "homepage": "https://github.com/xiaquwan1001/pi-workspace-sync#readme",
+  "homepage": "https://github.com/xuqianhui1001/pi-workspace-sync#readme",
   "bugs": {
-    "url": "https://github.com/xiaquwan1001/pi-workspace-sync/issues"
+    "url": "https://github.com/xuqianhui1001/pi-workspace-sync/issues"
   },
   "publishConfig": {
     "access": "public"
