@@ -9,6 +9,7 @@ import { EXIT, makeEnvelope } from '../src/protocol/index.mjs';
 import { loadConfig } from '../src/core/config.mjs';
 import { readAllObjects, readManifestFile, readView } from '../src/core/sync/store.mjs';
 import { syncEngine } from '../src/core/sync/engine.mjs';
+import { publishData } from '../src/core/publish.mjs';
 import { runRebuild } from '../src/core/commands/rebuild.mjs';
 
 const GIT_ENV = {
@@ -389,3 +390,138 @@ test('旧仓已有跟踪 views/：兼容忽略、不提交不删除旧历史，�
   assert.ok(remoteTree.includes('views/auto.next/old.json'), '旧 views 历史文件不被删除');
   assert.ok(remoteTree.includes('objects/auto.next/dev-a/new-key.json'));
 });
+
+// 同时保留暂存版和工作树版，不能只看 status 中是否还列出了文件名。
+function dirtyDeviceRepo(t, initial) {
+  const root = tmpRoot('device-scope');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, 'data');
+  gitRun(root, ['init', '-q', '-b', 'sync/v1', repo]);
+  const git = (...args) => gitRun(repo, args).out;
+  const put = (name, value) => writeJson(path.join(repo, name), value);
+  const cfgCtx = writeConfig(root, { deviceId: 'dev-a', repoDir: repo, stateDir: path.join(root, 'state') });
+  const foreign = 'objects/auto.next/dev-ab';
+  const staged = ['views/legacy.json', `${foreign}/staged.json`, 'sync/epoch-dev-ab.json'];
+  const unstaged = [`${foreign}/modified.json`, 'sync/manifest-dev-ab.json'];
+  if (!initial) {
+    for (const name of [...staged, ...unstaged]) put(name, 'base');
+    git('add', '--', ...staged, ...unstaged);
+    git('commit', '-qm', 'base');
+  }
+  for (const name of staged) put(name, 'index');
+  git('add', '--', ...staged);
+  for (const name of [...staged, ...unstaged, 'sync/unrelated.json']) put(name, 'worktree');
+  fs.writeFileSync(path.join(repo, foreign, 'zero.json'), '');
+  const snapshot = () => ({
+    index: git('diff', '--cached', '--no-renames', '--binary'),
+    unstaged: git('diff', '--no-renames', '--binary'),
+    other: snapshotDir(path.join(repo, foreign)),
+    views: snapshotDir(path.join(repo, 'views')),
+  });
+  const before = snapshot();
+  const obj = nextObj('dev-a', 'mine', 'local', '2026-01-01T00:00:00.000Z');
+  const own = ['objects/auto.next/dev-a/mine.json', 'sync/epoch-dev-a.json', 'sync/manifest-dev-a.json'];
+  const preparePublish = () => {
+    put(own[0], obj);
+    put(own[1], { epoch: 1 });
+    put(own[2], { seq: 1 });
+  };
+  const check = () => {
+    const changes = git('diff-tree', '--root', '--no-commit-id', '-r', '--name-only', 'HEAD');
+    assert.deepEqual(changes.split('\n'), own);
+    assert.deepEqual(snapshot(), before);
+  };
+  return { cfgCtx, git, repo, root, obj, own, put, check, preparePublish };
+}
+
+for (const initial of [true, false]) {
+  const phase = initial ? '首次提交' : '已有 HEAD';
+  test(`publish ${phase}：只提交本设备对象及两个水位，保留他机、views 与原暂存`, (t) => {
+    const d = dirtyDeviceRepo(t, initial);
+    d.preparePublish();
+    const result = publishData(d.cfgCtx, 'local');
+    assert.equal(result.rc, 2, '无 remote 也应先完成本地提交');
+    d.check();
+    const head = d.git('rev-parse', 'HEAD');
+    assert.equal(publishData(d.cfgCtx, 'noop').rc, 2);
+    assert.equal(d.git('rev-parse', 'HEAD'), head);
+    d.check();
+  });
+
+  test(`sync ${phase}：只清理本机空对象，只提交本机路径，保留原暂存`, async (t) => {
+    const d = dirtyDeviceRepo(t, initial);
+    const zero = 'objects/auto.next/dev-a/zero.json';
+    d.put(zero, null);
+    fs.truncateSync(path.join(d.repo, zero));
+    const result = await syncEngine({ cfgCtx: d.cfgCtx, adapters: () => [d.obj], noNet: true });
+    assert.equal(result.rc, 0);
+    assert.deepEqual(result.pruned, [zero]);
+    d.check();
+  });
+}
+
+test('设备隔离：提交被拒绝后不残留本次暂存，也不动其他暂存或本机工作树', (t) => {
+  const d = dirtyDeviceRepo(t, false);
+  d.preparePublish();
+  const before = d.git('ls-files', '--stage');
+  const head = d.git('rev-parse', 'HEAD');
+  const objects = snapshotDir(path.join(d.repo, 'objects'));
+  const result = publishData(d.cfgCtx, ''); // Git 拒绝空提交消息
+  assert.equal(result.rc, 1);
+  assert.match(result.error, /commit/);
+  assert.equal(d.git('rev-parse', 'HEAD'), head);
+  assert.equal(d.git('ls-files', '--stage'), before);
+  assert.deepEqual(snapshotDir(path.join(d.repo, 'objects')), objects);
+});
+
+test('设备隔离：有暂存且远端领先时中止，不自动 stash 或覆盖暂存', async (t) => {
+  const d = dirtyDeviceRepo(t, false);
+  const remote = path.join(d.root, 'ahead.git');
+  gitRun(d.root, ['init', '-q', '--bare', remote]);
+  d.git('remote', 'add', 'origin', remote);
+  d.git('push', '-qu', 'origin', 'sync/v1');
+  const peer = cloneFrom(d.root, remote, 'peer');
+  writeJson(path.join(peer, 'views', 'legacy.json'), 'index');
+  gitRun(peer, ['commit', '-qm', 'peer', '--', 'views/legacy.json']);
+  gitRun(peer, ['push', '-q', 'origin', 'sync/v1']);
+  const before = d.git('ls-files', '--stage');
+  const head = d.git('rev-parse', 'HEAD');
+  const res = await syncEngine({ cfgCtx: d.cfgCtx, adapters: () => assert.fail('不应继续采集') });
+  assert.equal(res.rc, EXIT.DEGRADED);
+  assert.match(res.pull.detail, /暂存/);
+  assert.equal(d.git('rev-parse', 'HEAD'), head);
+  assert.equal(d.git('ls-files', '--stage'), before);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(d.repo, 'views/legacy.json'), 'utf8')), 'worktree');
+});
+
+for (const mode of ['sync', 'publish']) {
+  test(`${mode} 通过临时裸仓发布时不得用 autostash 改写预暂存`, async (t) => {
+    const d = dirtyDeviceRepo(t, false);
+    const remote = path.join(d.root, 'remote.git');
+    gitRun(d.root, ['init', '-q', '--bare', remote]);
+    d.git('remote', 'add', 'origin', remote);
+    d.git('push', '-qu', 'origin', 'sync/v1');
+    if (mode === 'publish') d.preparePublish();
+    const res = mode === 'publish' ? publishData(d.cfgCtx, 'push')
+      : await syncEngine({ cfgCtx: d.cfgCtx, adapters: () => [d.obj] });
+    assert.equal(res.rc, 0, JSON.stringify(res));
+    assert.equal(gitRun(remote, ['rev-parse', 'sync/v1']).out, d.git('rev-parse', 'HEAD'));
+    d.check();
+  });
+
+  test(`${mode} 遇本机同路径预暂存，在写入、清理及提交前拒绝`, async (t) => {
+    const d = dirtyDeviceRepo(t, true);
+    d.preparePublish();
+    d.git('add', '--', d.own[0]);
+    fs.truncateSync(path.join(d.repo, d.own[0]));
+    const index = d.git('ls-files', '--stage');
+    const objects = snapshotDir(path.join(d.repo, 'objects'));
+    const res = mode === 'publish' ? publishData(d.cfgCtx, 'reject')
+      : await syncEngine({ cfgCtx: d.cfgCtx, adapters: () => [d.obj], noNet: true });
+    assert.match(res.error || res.commit?.error || '', /暂存/);
+    assert.notEqual(res.rc, 0);
+    assert.notEqual(gitRun(d.repo, ['rev-parse', '--verify', 'HEAD'], { allowFail: true }).rc, 0);
+    assert.equal(d.git('ls-files', '--stage'), index);
+    assert.deepEqual(snapshotDir(path.join(d.repo, 'objects')), objects);
+  });
+}

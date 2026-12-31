@@ -37,6 +37,7 @@ pws selftest                              # 本地夹具自检（无网络）
 ## 数据仓权威内容与本机派生视图
 
 - **数据仓（跨设备 git 合并面）只保存权威输入与水位**：`objects/<kind>/<deviceId>/<fileKey>.json` 是各设备不可变的输入对象，`sync/manifest-<deviceId>.json`、`sync/epoch-<deviceId>.json` 是水位；提交/发布只 `git add` 自身设备 `objects/` 与 `sync/`，不改他人对象、不强制 push。
+- **保护已有暂存**：首次和后续提交都只包含本机的已知 kind 对象和上述两个水位；空对象清理也只在本设备目录内进行。其他路径的暂存与工作树版本分别保留。若本机范围内已有暂存，或有暂存且远端更新需要合并，命令会明确中止，不自动 stash；请先处理暂存再重试。
 - **派生视图与冲突元数据只在本机状态目录**：`status`/`rebuild`/`readView` 读取的本机视图位于 `$stateDir/views/<kind>/<fileKey>.json`（默认 `~/.local/state/pi-workspace-sync/views`），冲突在 `$stateDir/conflicts/`；它们由全部设备的权威对象确定性重放生成，可随时 `pws rebuild` 丢弃重建。视图/冲突不属于数据仓 git 跟踪面，因此不同设备各自重算不会制造跨设备 merge 冲突。
 - **旧仓兼容与迁移**：旧数据仓历史里已有的被跟踪 `views/` 不再被读取、写入或提交，新版本也不会删除远端历史或改写旧提交；它们仅作为非权威旧缓存留在原处。迁移只需升级后跑一次 `pws rebuild`（或下一次 `pws sync`）把视图材质化到本机 `$stateDir/views`。若旧 `views/` 仍在工作树中且被跟踪，可自行决定是否清理，但不要把它当作权威数据。
 - **只读边界**：本机重建的视图只是派生展示，不是写回任务板 DB、mailbox、auto/next 等宿主状态的路径；写回只走 `pws import`（v1 为只读镜像，默认拒绝）。宿主运行态对 `status`/`rebuild`/`resolve`/sync 采集保持只读。

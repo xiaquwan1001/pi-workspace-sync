@@ -237,10 +237,14 @@ export function readAllObjects(repoRoot, { kinds = null } = {}) {
   return { objects, skipped };
 }
 
-// 剔除 objects/ 下 0 字节 .json（返回相对路径列表）；只动数据仓 objects，不动 .git。
-export function pruneEmptyFiles(repoRoot) {
+// 只清理已知 kind 下本机的空对象；不沿符号链接走到其他设备。
+export function pruneEmptyFiles(repoRoot, deviceId) {
+  assertSafeDeviceId(deviceId);
   const removed = [];
+  if (fs.lstatSync(path.join(repoRoot, 'objects'), { throwIfNoEntry: false })?.isSymbolicLink()) return removed;
   for (const file of listObjectFiles(repoRoot)) {
+    const parts = path.relative(repoRoot, file).split(path.sep);
+    if (parts.length !== 4 || parts[2] !== deviceId || !Object.hasOwn(KINDS, parts[1])) continue;
     try {
       if (fs.statSync(file).size === 0) {
         fs.unlinkSync(file);
@@ -251,8 +255,8 @@ export function pruneEmptyFiles(repoRoot) {
   return removed;
 }
 
-export function pruneEmptyObjects(repoRoot) {
-  return pruneEmptyFiles(repoRoot);
+export function pruneEmptyObjects(repoRoot, deviceId) {
+  return pruneEmptyFiles(repoRoot, deviceId);
 }
 
 // 派生视图默认目录：stateDir/views（每台设备本机）；无 stateDir 时仅低层 API 回退 repoRoot/views。

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { EXIT, KINDS, validateObject } from '../../protocol/index.mjs';
 import { assertSafeDeviceId, git, isDir, readJson } from '../util.mjs';
 import { DATA_REPO_WRITE_LOCK, journal, withLock } from '../locks.mjs';
-import { emptyObjects } from '../publish.mjs';
+import { commitOwn, deviceWriteError, emptyObjects, pullForSync } from '../publish.mjs';
 import {
   buildTombstone,
   objectPath,
@@ -200,28 +200,6 @@ function remoteNameList(repoRoot) {
   return r.out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
 }
 
-function abortRebase(repoRoot) {
-  for (const marker of ['rebase-merge', 'rebase-apply']) {
-    if (fs.existsSync(path.join(repoRoot, '.git', marker))) {
-      git(repoRoot, ['rebase', '--abort'], { timeout: 60000 });
-    }
-  }
-}
-
-function pullFromRemote(repoRoot, remote, branch) {
-  const ff = git(repoRoot, ['pull', '--ff-only', '--quiet', remote, branch], { timeout: 120000 });
-  if (ff.rc === 0) return { rc: 0, strategy: 'ff-only' };
-  const ffText = `${ff.err || ''}${ff.out || ''}`;
-  // 远端尚无该分支（首次发布）不算失败：后续 push 会创建分支。
-  if (/couldn't find remote ref/i.test(ffText)) return { rc: 0, skipped: true, reason: 'remote-ref-missing' };
-  const rb = git(repoRoot, ['pull', '--rebase', '--autostash', '--quiet', remote, branch], { timeout: 180000 });
-  if (rb.rc === 0) return { rc: 0, strategy: 'rebase' };
-  const rbText = `${rb.err || ''}${rb.out || ''}`;
-  abortRebase(repoRoot);
-  if (/couldn't find remote ref/i.test(rbText)) return { rc: 0, skipped: true, reason: 'remote-ref-missing' };
-  return { rc: rb.rc || ff.rc || 1, strategy: 'failed', detail: `${rbText || ffText}`.trim().slice(-400) };
-}
-
 function planObjectWrites(repoRoot, deviceId, objects, maxBytes) {
   let wouldWrite = 0;
   let unchanged = 0;
@@ -255,57 +233,13 @@ function planObjectWrites(repoRoot, deviceId, objects, maxBytes) {
   return { wouldWrite, unchanged, invalid, errors };
 }
 
-function ownPathspecs(repoRoot, deviceId) {
-  const specs = [];
-  const base = path.join(repoRoot, 'objects');
-  if (isDir(base)) {
-    for (const kind of fs.readdirSync(base).sort()) {
-      if (isDir(path.join(base, kind, deviceId))) specs.push(`objects/${kind}/${deviceId}`);
-    }
-  }
-  // 派生 views 只写本机 stateDir，不纳入提交；旧仓已有 views/ 兼容忽略（不 add、不删）。
-  if (isDir(path.join(repoRoot, 'sync'))) specs.push('sync');
-  return specs;
-}
-
-function commitOwn(cfgCtx, repoRoot, deviceId, specs, message) {
-  if (!specs.length) return { committed: false, reason: 'no-paths' };
-  const add = git(repoRoot, ['add', '--', ...specs], { timeout: 60000 });
-  if (add.rc !== 0) {
-    return { committed: false, error: `git add 失败：${(add.err || '').trim().slice(0, 200)}` };
-  }
-  const staged = git(repoRoot, ['diff', '--cached', '--name-only', '--', ...specs], { timeout: 30000 });
-  if (staged.rc !== 0) return { committed: false, error: (staged.err || '').trim().slice(0, 200) };
-  if (!staged.out.trim()) return { committed: false, reason: 'clean' };
-  let commit = git(repoRoot, ['commit', '-q', '-m', message, '--', ...specs], { timeout: 120000 });
-  if (commit.rc !== 0) {
-    git(repoRoot, ['config', 'user.name', 'pi-workspace-sync']);
-    git(repoRoot, ['config', 'user.email', 'pws@localhost']);
-    commit = git(repoRoot, ['commit', '-q', '-m', message, '--', ...specs], { timeout: 120000 });
-  }
-  if (commit.rc !== 0) return { committed: false, error: `commit 失败：${(commit.err || '').trim().slice(0, 200)}` };
-  return { committed: true };
-}
-
 async function pushWithRetries(repoRoot, remote, branch, retries) {
   const attempts = Math.max(1, Math.floor(Number(retries) || 1));
   let last = { rc: 1, detail: '' };
   for (let i = 1; i <= attempts; i += 1) {
-    const pull = git(repoRoot, ['pull', '--rebase', '--autostash', '--quiet', remote, branch], { timeout: 180000 });
+    const pull = pullForSync(repoRoot, remote, branch);
     if (pull.rc !== 0) {
-      const txt = `${pull.err || pull.out}`.trim();
-      if (!/couldn't find remote ref/i.test(txt)) {
-        abortRebase(repoRoot);
-        // 拉取失败后不得继续推送：返回失败由调用方降级并保留本地提交。
-        return {
-          rc: pull.rc || 1,
-          attempts: i,
-          remote,
-          remotes: [remote],
-          detail: `pull --rebase: ${txt.slice(-300)}`,
-          stage: 'pull',
-        };
-      }
+      return { rc: pull.rc, attempts: i, remote, remotes: [remote], detail: pull.detail, stage: 'pull' };
     }
     const push = git(repoRoot, ['push', '--porcelain', remote, `HEAD:refs/heads/${branch}`], { timeout: 180000 });
     if (push.rc === 0) return { rc: 0, attempts: i, remote, remotes: [remote], detail: '' };
@@ -359,11 +293,13 @@ export async function syncEngine({
 
     // 1) pull 后再读水位，避免旧副本用拉取前的 manifest/epoch 覆盖刚取回的进度。
     let pull = { rc: 0, skipped: true };
-    if (!pushOnly && !noNet && !dryRun) {
+    let writeError = !dryRun && deviceWriteError(repoRoot, deviceId);
+    if (!writeError && !pushOnly && !noNet && !dryRun) {
       pull = gitRepo && hasRemote
-        ? pullFromRemote(repoRoot, remote, branch)
+        ? pullForSync(repoRoot, remote, branch)
         : { rc: 0, skipped: true, reason: gitRepo ? `no-remote:${remote}` : 'not-git' };
     }
+    if (!writeError && !dryRun && !pull.skipped && pull.rc === 0) writeError = deviceWriteError(repoRoot, deviceId);
     const existingEpoch = readEpoch(repoRoot, deviceId);
     const epoch = Number.isFinite(existingEpoch?.epoch) ? existingEpoch.epoch : 1;
     const manifestPrev = readManifest(repoRoot, deviceId, { epoch });
@@ -398,6 +334,11 @@ export async function syncEngine({
       pull,
       push: { rc: 0, skipped: true, remotes: [] },
     };
+
+    if (writeError) {
+      return { ...out, rc: EXIT.DEGRADED, ok: false, degraded: true, aborted: true, abort_reason: 'unsafe-write',
+        commit: { committed: false, error: writeError }, push: { ...out.push, reason: 'unsafe-write', detail: writeError } };
+    }
 
     // 真正尝试拉取且失败：中止在写对象/重建/提交/推送之前，保留本地原状态并返回可重试降级。
     if (pull.rc !== 0) {
@@ -473,7 +414,7 @@ export async function syncEngine({
       out.invalid_objects = plan.errors.slice(0, 20);
       out.would_write = plan.wouldWrite;
     } else if (!pushOnly) {
-      out.pruned = pruneEmptyObjects(repoRoot);
+      out.pruned = pruneEmptyObjects(repoRoot, deviceId);
       out.git_empty_objects = gitRepo ? emptyObjects(repoRoot) : [];
       const wr = writeObjects(repoRoot, deviceId, objectsToWrite, { maxBytes });
       out.written = wr.written;
@@ -534,16 +475,17 @@ export async function syncEngine({
       }
     }
 
-    // 5) commit（只 add 自身 deviceId 的 objects 目录 + sync；派生 views 留在本机 stateDir）
+    // 5) 只提交本设备的对象及两个水位文件。
     if (!dryRun && gitRepo) {
-      const specs = ownPathspecs(repoRoot, deviceId);
-      const message = `sync(${deviceId}): objects ${out.written}`;
-      out.commit = commitOwn(cfgCtx, repoRoot, deviceId, specs, message);
-      if (out.commit.error) out.degraded = true;
+      out.commit = commitOwn(repoRoot, deviceId, `sync(${deviceId}): objects ${out.written}`);
+      if (out.commit.error) {
+        out.degraded = true;
+        out.push = { ...out.push, reason: 'commit-failed', detail: out.commit.error };
+      }
     }
 
     // 6) push（3 次重试；断网/远端不可达降级 rc=3 且本地进度保留）
-    if (!dryRun && !noNet) {
+    if (!dryRun && !noNet && !out.commit?.error) {
       if (!gitRepo) {
         out.push = { rc: 0, skipped: true, reason: 'not-git' };
       } else if (!hasRemote) {
