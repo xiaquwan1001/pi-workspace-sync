@@ -1,10 +1,12 @@
 // sync 引擎：lock → pull → adapters → objects → views → manifest → git add（仅自身路径）→ push（重试/降级）。
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { EXIT, WRITABLE_KINDS, validateObject } from '../../protocol/index.mjs';
 import { assertSafeDeviceId, git, isDir, readJson } from '../util.mjs';
 import { DATA_REPO_WRITE_LOCK, journal, withLock } from '../locks.mjs';
-import { commitOwn, deviceWriteError, emptyObjects, pullForSync } from '../publish.mjs';
+import { commitOwn, deviceWriteError, emptyObjects } from '../publish.mjs';
+import { pullForSync, pushWithRetries } from '../sync-remote.mjs';
 import {
   buildTombstone,
   objectPath,
@@ -22,10 +24,6 @@ function listOf(value) {
   if (value === undefined || value === null || value === '') return [];
   if (Array.isArray(value)) return value.flatMap(listOf);
   return String(value).split(',').map((s) => s.trim()).filter(Boolean);
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => { setTimeout(resolve, ms); });
 }
 
 function adapterCtx(cfgCtx, deviceId, now) {
@@ -233,26 +231,6 @@ function planObjectWrites(repoRoot, deviceId, objects, maxBytes) {
   return { wouldWrite, unchanged, invalid, errors };
 }
 
-async function pushWithRetries(repoRoot, remote, branch, retries) {
-  const attempts = Math.max(1, Math.floor(Number(retries) || 1));
-  let last = { rc: 1, detail: '' };
-  for (let i = 1; i <= attempts; i += 1) {
-    const pull = pullForSync(repoRoot, remote, branch);
-    if (pull.rc !== 0) {
-      return { rc: pull.rc, attempts: i, remote, remotes: [remote], detail: pull.detail, stage: 'pull' };
-    }
-    const push = git(repoRoot, ['push', '--porcelain', remote, `HEAD:refs/heads/${branch}`], { timeout: 180000 });
-    if (push.rc === 0) return { rc: 0, attempts: i, remote, remotes: [remote], detail: '' };
-    const detail = `${push.out || ''}${push.err || ''}`.trim().slice(-400);
-    last = { rc: push.rc, detail };
-    const retryable = ['[rejected]', 'non-fast-forward', 'fetch first', '[remote rejected]', 'already non-fast-forward']
-      .some((k) => detail.includes(k));
-    if (!retryable && i >= attempts) break;
-    if (i < attempts) await sleep(50);
-  }
-  return { rc: last.rc || 1, attempts, remote, remotes: [remote], detail: last.detail };
-}
-
 export async function syncEngine({
   cfgCtx,
   args = {},
@@ -282,7 +260,6 @@ export async function syncEngine({
   const stateDir = cfgCtx.paths?.stateDir || cfg.state?.dir;
   const branch = cfg.data?.branch || 'sync/v1';
   const remote = cfg.data?.remote || 'origin';
-  const retries = Number.isFinite(cfg.sync?.push_retries) ? cfg.sync.push_retries : 3;
   const nowMs = now instanceof Date ? now.getTime() : Date.now();
   const nowIso = new Date(nowMs).toISOString();
 
@@ -483,16 +460,17 @@ export async function syncEngine({
       }
     }
 
-    // 6) push（3 次重试；断网/远端不可达降级 rc=3 且本地进度保留）
+    // 6) push（默认最多 3 轮；断网/远端不可达降级 rc=3 且本地进度保留）
     if (!dryRun && !noNet && !out.commit?.error) {
       if (!gitRepo) {
         out.push = { rc: 0, skipped: true, reason: 'not-git' };
       } else if (!hasRemote) {
         out.push = { rc: 0, skipped: true, reason: `no-remote:${remote}` };
       } else {
-        const pushed = await pushWithRetries(repoRoot, remote, branch, retries);
-        out.push = pushed;
-        if (pushed.rc !== 0) out.degraded = true;
+        out.push = await pushWithRetries(repoRoot, remote, branch, {
+          retries: cfg.sync?.push_retries, pause: () => sleep(50),
+        });
+        if (out.push.rc !== 0) out.degraded = true;
       }
     }
 

@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { KINDS } from '../protocol/index.mjs';
 import { assertSafeDeviceId, git, isDir } from './util.mjs';
-import { currentBranch, pushRef } from './gitops.mjs';
+import { currentBranch } from './gitops.mjs';
+import { pushWithRetries } from './sync-remote.mjs';
 import { DATA_REPO_WRITE_LOCK, withLock } from './locks.mjs';
 
 export function emptyObjects(root) {
@@ -94,42 +95,7 @@ export function commitOwn(root, deviceId, message, { dry = false } = {}) {
   return { committed: true };
 }
 
-// 暂存区非空时，rebase --autostash 会混合暂存/未暂存版本。只验证无需整合远端的情形。
-export function pullForSync(root, remote, branch) {
-  const staged = git(root, ['diff', '--cached', '--quiet', '--ita-visible-in-index']);
-  if (staged.rc > 1) return { rc: staged.rc, detail: '无法检查暂存区' };
-  const args = staged.rc === 1 ? ['fetch'] : ['pull', '--no-rebase', '--ff-only', '--no-autostash'];
-  const ff = git(root, [...args, '--quiet', remote, branch], { timeout: 120000 });
-  if (/couldn't find remote ref/i.test(ff.err)) return { rc: 0, skipped: true, reason: 'remote-ref-missing' };
-  if (staged.rc === 1) {
-    if (ff.rc !== 0) return { rc: ff.rc, detail: ff.err.trim().slice(-400) };
-    if (git(root, ['merge-base', '--is-ancestor', 'FETCH_HEAD', 'HEAD']).rc !== 0) {
-      return { rc: 1, detail: '远端需要整合，请先处理暂存变更后重试' };
-    }
-    return { rc: 0, skipped: true, reason: 'up-to-date' };
-  }
-  if (ff.rc === 0) return { rc: 0, strategy: 'ff-only' };
-  const rb = git(root, ['pull', '--rebase', '--no-autostash', '--quiet', remote, branch], { timeout: 180000 });
-  if (rb.rc === 0) return { rc: 0, strategy: 'rebase' };
-  for (const marker of ['rebase-merge', 'rebase-apply']) {
-    if (fs.existsSync(path.join(root, '.git', marker))) git(root, ['rebase', '--abort'], { timeout: 60000 });
-  }
-  return { rc: rb.rc, strategy: 'failed', detail: (rb.err || ff.err).trim().slice(-400) };
-}
-
-function rebasePush(root, remote, branch, attempts = 3) {
-  let last = '';
-  for (let i = 0; i < attempts; i += 1) {
-    const pull = pullForSync(root, remote, branch);
-    if (pull.rc !== 0) return { ok: false, detail: pull.detail };
-    const pushed = pushRef(root, remote, `HEAD:refs/heads/${branch}`, { timeout: 180000 });
-    if (pushed.ok) return pushed;
-    last = pushed.detail;
-    if (['[rejected]', 'non-fast-forward', 'fetch first', '[remote rejected]'].some((k) => pushed.detail.includes(k))) continue;
-    return { ok: false, detail: pushed.detail };
-  }
-  return { ok: false, detail: last };
-}
+export { pullForSync } from './sync-remote.mjs';
 
 function publishLocked(cfgCtx, message, { dry = false } = {}) {
   const root = dataRepoRoot(cfgCtx);
@@ -149,8 +115,6 @@ function publishLocked(cfgCtx, message, { dry = false } = {}) {
   if (!names.includes(remote)) {
     return { rc: 2, error: `data.remote "${remote}" 在 ${root} 中不存在（现有 remote: ${names.join(', ') || '无'}）` };
   }
-  let ok = true;
-  let detail = '';
   if (!commit.committed) {
     const ref = `refs/remotes/${remote}/${branch}`;
     const rcv = git(root, ['rev-parse', '--verify', '-q', ref], { timeout: 15000 });
@@ -159,9 +123,9 @@ function publishLocked(cfgCtx, message, { dry = false } = {}) {
       if (ahead.rc === 0 && ahead.out.trim() === '0') return { rc: 0, detail: '', remotes: [remote] };
     }
   }
-  const res = rebasePush(root, remote, branch);
-  if (!res.ok) { ok = false; detail = `${remote}: ${res.detail}`; }
-  return { rc: ok ? 0 : 1, detail, remotes: [remote] };
+  const res = pushWithRetries(root, remote, branch, { detailLimit: 600 });
+  if (res.rc !== 0) return { rc: 1, detail: `${remote}: ${res.detail}`, remotes: [remote] };
+  return { rc: 0, detail: '', remotes: [remote] };
 }
 
 export function publishData(cfgCtx, message, opts = {}) {

@@ -1,0 +1,163 @@
+// 只用临时裸仓和两个本地 clone；pre-push 在对端已通告旧 HEAD 后制造真实的更新竞争。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { core } from '../index.mjs';
+
+const branch = 'sync/v1';
+const epoch = 'sync/epoch-dev-a.json';
+
+function fixture(t, { race = false, reject = false, transient = false } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pws-push-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // 包括 pull --rebase 生成的新提交，不依赖开发机身份或网络。
+  for (const [name, value] of Object.entries({
+    GIT_ALLOW_PROTOCOL: 'file', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: os.devNull,
+    GIT_AUTHOR_NAME: 'fixture', GIT_AUTHOR_EMAIL: 'fixture@localhost',
+    GIT_COMMITTER_NAME: 'fixture', GIT_COMMITTER_EMAIL: 'fixture@localhost',
+  })) {
+    const prev = process.env[name];
+    process.env[name] = value;
+    t.after(() => { if (prev === undefined) delete process.env[name]; else process.env[name] = prev; });
+  }
+  const git = (dir, ...args) => execFileSync('git', ['-C', path.join(root, dir), ...args], {
+    encoding: 'utf8', timeout: 30000, stdio: 'pipe',
+  }).trim();
+  git('.', 'init', '-q', '--bare', '-b', branch, 'remote.git');
+  git('.', 'clone', '-q', 'remote.git', 'peer');
+  git('peer', 'commit', '-qm', 'initial', '--allow-empty');
+  git('peer', 'push', '-q', 'origin', 'HEAD');
+  git('.', 'clone', '-q', 'remote.git', 'device');
+  const repo = path.join(root, 'device');
+  const cfgCtx = {
+    home: root, deviceId: 'dev-a', paths: { dataDir: repo, stateDir: path.join(root, 'state') },
+    config: { data: { remote: 'origin', branch }, sync: {} },
+  };
+  fs.mkdirSync(path.join(repo, 'sync'));
+  fs.writeFileSync(path.join(repo, epoch), '{"epoch":1}\n');
+  const hook = (file, body) => fs.writeFileSync(path.join(root, file), `#!/bin/sh\nset -eu\n${body}\n`, { mode: 0o755 });
+  hook('device/.git/hooks/pre-push', `
+    echo push >> .git/pushes
+    ${transient ? 'echo "fatal: Connection reset by peer" >&2; exit 1' : ''}
+    ${race ? `if [ "$(wc -l < .git/pushes)" -eq 1 ]; then
+      unset $(git rev-parse --local-env-vars)
+      git -C ../peer commit -qm concurrent --allow-empty
+      git -C ../peer push -q origin HEAD
+    fi` : ''}`);
+  if (reject) hook('remote.git/hooks/pre-receive', 'exit 1');
+  const pushes = () => {
+    const file = path.join(repo, '.git', 'pushes');
+    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').length : 0;
+  };
+  const head = () => git('device', 'rev-parse', 'HEAD');
+  const remote = () => git('remote.git', 'rev-parse', branch);
+  const run = (mode) => {
+    if (mode === 'sync') return core.syncEngine({ cfgCtx, pushOnly: true, adapters: () => assert.fail('仅推不采集') });
+    const result = core.publish.publishData(cfgCtx, 'publish');
+    assert.equal(result.then, undefined, 'publishData 必须同步返回');
+    return result;
+  };
+  return { root, repo, cfgCtx, git, run, head, remote, pushes };
+}
+
+for (const mode of ['sync', 'publish']) {
+  test(`${mode}：推送时对端抢先更新，重新拉取后保留两边提交`, async (t) => {
+    const f = fixture(t, { race: true });
+    const res = await f.run(mode);
+    assert.equal(res.rc, 0);
+    assert.equal(f.pushes(), 2);
+    assert.equal(f.remote(), f.head());
+    assert.equal(f.git('device', 'rev-parse', 'HEAD^'), f.git('peer', 'rev-parse', 'HEAD'));
+    assert.equal(f.git('remote.git', 'ls-tree', '-r', '--name-only', branch), epoch);
+    if (mode === 'publish') assert.deepEqual(res, { rc: 0, detail: '', remotes: ['origin'] });
+    else {
+      assert.equal(res.pull.skipped, true);
+      assert.deepEqual(res.push, { rc: 0, attempts: 2, remote: 'origin', remotes: ['origin'], detail: '' });
+    }
+  });
+
+  test(`${mode}：服务端 hook 明确拒绝立即失败，不反复推送`, async (t) => {
+    const f = fixture(t, { reject: true });
+    const before = f.remote();
+    const res = await f.run(mode);
+    assert.equal(res.rc, mode === 'sync' ? 3 : 1);
+    assert.equal(f.pushes(), 1);
+    assert.equal(f.remote(), before);
+    assert.notEqual(f.head(), before);
+    if (mode === 'sync') {
+      assert.equal(res.degraded, true);
+      assert.equal(res.push.attempts, 1);
+      assert.equal(res.push.rc, 1);
+      assert.match(res.push.detail, /hook declined/);
+    } else {
+      assert.deepEqual(res.remotes, ['origin']);
+      assert.match(res.detail, /^origin: .*hook declined/s);
+    }
+  });
+
+  test(`${mode}：模拟瞬断，预算耗尽即返回最后一次错误，不叠加底层重试`, async (t) => {
+    const f = fixture(t, { transient: true });
+    f.cfgCtx.config.sync.push_retries = 2;
+    const before = f.remote();
+    const res = await f.run(mode);
+    assert.equal(res.rc, mode === 'sync' ? 3 : 1);
+    assert.match(res.push?.detail ?? res.detail, /Connection reset/);
+    assert.equal(f.pushes(), mode === 'sync' ? 2 : 3);
+    if (mode === 'sync') assert.equal(res.push.attempts, 2);
+    assert.equal(f.remote(), before);
+    assert.notEqual(f.head(), before);
+  });
+
+  test(`${mode}：重试拉取遇暂存保护就停，不再推送，保留索引版与工作树版`, async (t) => {
+    const f = fixture(t, { race: true });
+    const file = path.join(f.repo, 'other');
+    fs.writeFileSync(file, 'index');
+    f.git('device', 'add', '--', 'other');
+    fs.writeFileSync(file, 'worktree');
+    const res = await f.run(mode);
+    assert.equal(res.rc, mode === 'sync' ? 3 : 1);
+    assert.match(res.push?.detail ?? res.detail, /暂存/);
+    if (mode === 'sync') {
+      assert.equal(res.push.attempts, 2);
+      assert.equal(res.push.stage, 'pull');
+      assert.notEqual(res.push.rc, 0);
+    }
+    assert.equal(f.pushes(), 1);
+    assert.equal(f.remote(), f.git('peer', 'rev-parse', 'HEAD'));
+    assert.equal(f.git('device', 'show', ':other'), 'index');
+    assert.equal(fs.readFileSync(file, 'utf8'), 'worktree');
+  });
+
+  test(`${mode}：离线时 dry 不提交；发布前拉取失败保留本地提交且不推`, async (t) => {
+    const f = fixture(t);
+    const before = f.head();
+    fs.renameSync(path.join(f.root, 'remote.git'), path.join(f.root, 'offline.git'));
+    const dry = mode === 'sync' ? await core.syncEngine({ cfgCtx: f.cfgCtx, dryRun: true, adapters: [] })
+      : core.publish.publishData(f.cfgCtx, 'dry', { dry: true });
+    assert.equal(dry.rc, 0);
+    assert.equal(f.head(), before);
+    const res = await f.run(mode);
+    assert.equal(res.rc, mode === 'sync' ? 3 : 1);
+    if (mode === 'sync') {
+      assert.equal(res.push.stage, 'pull');
+      assert.equal(res.push.attempts, 1);
+      assert.notEqual(res.push.rc, 0);
+    } else assert.match(res.detail, /^origin: .+/);
+    assert.notEqual(f.head(), before);
+    assert.equal(f.pushes(), 0);
+  });
+}
+
+test('sync：push_retries=0 仍尝试一次，竞争失败不再重试', async (t) => {
+  const f = fixture(t, { race: true });
+  f.cfgCtx.config.sync.push_retries = 0;
+  const res = await f.run('sync');
+  assert.equal(res.rc, 3);
+  assert.equal(res.push.attempts, 1);
+  assert.notEqual(res.push.rc, 0);
+  assert.equal(f.pushes(), 1);
+  assert.notEqual(f.remote(), f.head());
+});
