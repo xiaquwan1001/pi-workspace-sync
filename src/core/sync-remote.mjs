@@ -3,6 +3,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { git } from './util.mjs';
 
+// 重放沿用原作者。只查配置键名，按字段补齐本次 pull 缺失的提交者身份。
+function rebaseEnv(root) {
+  const keys = git(root, ['config', '--name-only', '--get-regexp', '^(user|committer)\\.(name|email)$']);
+  if (keys.rc !== 0 && keys.rc !== 1) return {}; // 1 表示无匹配；查询异常时交回 Git 处理。
+  const env = {};
+  if (process.env.GIT_COMMITTER_NAME === undefined && !/\.name$/m.test(keys.out)) {
+    env.GIT_COMMITTER_NAME = 'pi-workspace-sync';
+  }
+  if (process.env.GIT_COMMITTER_EMAIL === undefined && !/\.email$/m.test(keys.out)) {
+    env.GIT_COMMITTER_EMAIL = process.env.EMAIL || 'pws@localhost';
+  }
+  return env;
+}
+
 // 暂存区非空时，rebase --autostash 会混合暂存/未暂存版本。只验证无需整合远端的情形。
 export function pullForSync(root, remote, branch) {
   const staged = git(root, ['diff', '--cached', '--quiet', '--ita-visible-in-index']);
@@ -18,7 +32,9 @@ export function pullForSync(root, remote, branch) {
     return { rc: 0, skipped: true, reason: 'up-to-date' };
   }
   if (ff.rc === 0) return { rc: 0, strategy: 'ff-only' };
-  const rb = git(root, ['pull', '--rebase', '--no-autostash', '--quiet', remote, branch], { timeout: 180000 });
+  const rb = git(root, ['pull', '--rebase', '--no-autostash', '--quiet', remote, branch], {
+    timeout: 180000, env: rebaseEnv(root),
+  });
   if (rb.rc === 0) return { rc: 0, strategy: 'rebase' };
   for (const marker of ['rebase-merge', 'rebase-apply']) {
     if (fs.existsSync(path.join(root, '.git', marker))) git(root, ['rebase', '--abort'], { timeout: 60000 });

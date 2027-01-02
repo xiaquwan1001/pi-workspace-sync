@@ -10,27 +10,30 @@ import { core } from '../index.mjs';
 const branch = 'sync/v1';
 const epoch = 'sync/epoch-dev-a.json';
 
-function fixture(t, { race = false, reject = false, transient = false } = {}) {
+function fixture(t, { race = false, reject = false, transient = false, cloneConfig = [] } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pws-push-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  // 包括 pull --rebase 生成的新提交，不依赖开发机身份或网络。
+  // 仅夹具造提交时指定身份，不给被测的 pull --rebase 注入开发机身份。
   for (const [name, value] of Object.entries({
-    GIT_ALLOW_PROTOCOL: 'file', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: os.devNull,
-    GIT_AUTHOR_NAME: 'fixture', GIT_AUTHOR_EMAIL: 'fixture@localhost',
-    GIT_COMMITTER_NAME: 'fixture', GIT_COMMITTER_EMAIL: 'fixture@localhost',
+    GIT_ALLOW_PROTOCOL: 'file', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(root, 'global.gitconfig'),
+    GIT_CONFIG: undefined, GIT_CONFIG_COUNT: undefined, GIT_CONFIG_PARAMETERS: undefined, EMAIL: undefined,
+    GIT_AUTHOR_NAME: undefined, GIT_AUTHOR_EMAIL: undefined,
+    GIT_COMMITTER_NAME: undefined, GIT_COMMITTER_EMAIL: undefined,
   })) {
     const prev = process.env[name];
-    process.env[name] = value;
+    if (value === undefined) delete process.env[name]; else process.env[name] = value;
     t.after(() => { if (prev === undefined) delete process.env[name]; else process.env[name] = prev; });
   }
   const git = (dir, ...args) => execFileSync('git', ['-C', path.join(root, dir), ...args], {
     encoding: 'utf8', timeout: 30000, stdio: 'pipe',
   }).trim();
+  const commit = (dir, ...args) => git(dir, '-c', `user.name=${dir}`, '-c', `user.email=${dir}@localhost`,
+    'commit', '-q', ...args);
   git('.', 'init', '-q', '--bare', '-b', branch, 'remote.git');
   git('.', 'clone', '-q', 'remote.git', 'peer');
-  git('peer', 'commit', '-qm', 'initial', '--allow-empty');
+  commit('peer', '-m', 'initial', '--allow-empty');
   git('peer', 'push', '-q', 'origin', 'HEAD');
-  git('.', 'clone', '-q', 'remote.git', 'device');
+  git('.', 'clone', '-q', ...cloneConfig.flatMap((entry) => ['-c', entry]), 'remote.git', 'device');
   const repo = path.join(root, 'device');
   const cfgCtx = {
     home: root, deviceId: 'dev-a', paths: { dataDir: repo, stateDir: path.join(root, 'state') },
@@ -44,7 +47,7 @@ function fixture(t, { race = false, reject = false, transient = false } = {}) {
     ${transient ? 'echo "fatal: Connection reset by peer" >&2; exit 1' : ''}
     ${race ? `if [ "$(wc -l < .git/pushes)" -eq 1 ]; then
       unset $(git rev-parse --local-env-vars)
-      git -C ../peer commit -qm concurrent --allow-empty
+      git -C ../peer -c user.name=peer -c user.email=peer@localhost commit -qm concurrent --allow-empty
       git -C ../peer push -q origin HEAD
     fi` : ''}`);
   if (reject) hook('remote.git/hooks/pre-receive', 'exit 1');
@@ -60,10 +63,66 @@ function fixture(t, { race = false, reject = false, transient = false } = {}) {
     assert.equal(result.then, undefined, 'publishData 必须同步返回');
     return result;
   };
-  return { root, repo, cfgCtx, git, run, head, remote, pushes };
+  return { root, repo, cfgCtx, git, commit, run, head, remote, pushes };
+}
+
+function diverge(f, peerPath) {
+  f.git('device', 'add', '--', epoch);
+  f.commit('device', '-m', 'local');
+  fs.mkdirSync(path.join(f.root, 'peer', 'sync'));
+  fs.writeFileSync(path.join(f.root, 'peer', peerPath), '{"epoch":2}\n');
+  f.git('peer', 'add', '--', peerPath);
+  f.commit('peer', '-m', 'remote');
+  f.git('peer', 'push', '-q', 'origin', 'HEAD');
 }
 
 for (const mode of ['sync', 'publish']) {
+  for (const [label, cloneConfig, committer, env] of [
+    ['无身份', [], 'pi-workspace-sync <pws@localhost>'],
+    ['已配置身份', ['user.name=operator', 'user.email=op@localhost'], 'operator <op@localhost>'],
+    ['只配置提交者姓名', ['committer.name=reviewer'], 'reviewer <pws@localhost>'],
+    ['环境变量指定身份', [], 'worker <worker@localhost>', {
+      GIT_COMMITTER_NAME: 'worker', GIT_COMMITTER_EMAIL: 'worker@localhost',
+    }],
+  ]) {
+    test(`${mode}：${label}时分叉重放保留两端内容和作者，不写入身份配置`, async (t) => {
+      const f = fixture(t, { cloneConfig });
+      const peerPath = 'sync/epoch-dev-b.json';
+      diverge(f, peerPath);
+      if (env) Object.assign(process.env, env); // fixture 的 t.after 统一恢复
+      const config = () => fs.readFileSync(path.join(f.repo, '.git', 'config'), 'utf8');
+      const before = config();
+      const res = mode === 'sync' ? await core.syncEngine({ cfgCtx: f.cfgCtx, adapters: [] }) : f.run(mode);
+      assert.equal(res.rc, 0, res.pull?.detail ?? res.detail);
+      if (mode === 'sync') assert.equal(res.pull.strategy, 'rebase');
+      assert.equal(f.pushes(), 1);
+      assert.equal(f.remote(), f.head());
+      assert.equal(f.git('remote.git', 'show', `${branch}:${epoch}`), '{"epoch":1}');
+      assert.equal(f.git('remote.git', 'show', `${branch}:${peerPath}`), '{"epoch":2}');
+      const peerCommit = f.git('remote.git', 'log', '-1', '--format=%H', branch, '--', peerPath);
+      assert.equal(peerCommit, f.git('peer', 'rev-parse', 'HEAD'));
+      assert.equal(f.git('remote.git', 'log', '-1', '--format=%an <%ae>|%cn <%ce>', branch, '--', epoch),
+        `device <device@localhost>|${committer}`);
+      assert.equal(config(), before);
+      assert.equal(fs.existsSync(process.env.GIT_CONFIG_GLOBAL), false);
+    });
+  }
+
+  test(`${mode}：无身份时重放遇同路径冲突，恢复本地分支且不推送`, async (t) => {
+    const f = fixture(t);
+    diverge(f, epoch);
+    const local = f.head();
+    const remote = f.remote();
+    const res = await f.run(mode);
+    assert.equal(res.rc, mode === 'sync' ? 3 : 1);
+    if (mode === 'sync') assert.equal(res.push.stage, 'pull');
+    assert.equal(f.pushes(), 0);
+    assert.equal(f.head(), local);
+    assert.equal(f.remote(), remote);
+    assert.equal(f.git('device', 'branch', '--show-current'), branch);
+    assert.equal(f.git('device', 'status', '--porcelain'), '');
+  });
+
   test(`${mode}：推送时对端抢先更新，重新拉取后保留两边提交`, async (t) => {
     const f = fixture(t, { race: true });
     const res = await f.run(mode);
