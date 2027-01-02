@@ -84,8 +84,4 @@ node scripts/check-hardcode.mjs
 本仓不保留 `package-lock.json`；唯一 npm 依赖是同生态零依赖库 `pi-session-jsonl`（`>=0.1.0`），
 本地验证可把 sibling checkout 软链到 `node_modules/pi-session-jsonl`（`node_modules/` 已在 `.gitignore`）。
 
-## 历史与归档
-
-- `docs/pi-workspace-sync-design.md`：v2 改名与范围收敛设计；v3 起合并为单仓单包。
-- `docs/pi-sync-design.md`、`docs/implementation-plan.md`：对象同步层 v1 设计与实施计划（历史设计稿，含当时旧仓审计数据）。
-- 旧的四个子仓/四包（`pi-workspace-sync-{protocol,adapters,core,cli}`）已合并进本仓，旧远端仓仅作历史归档。
+[设计取舍与边界](docs/pi-workspace-sync-design.md)
