@@ -6,6 +6,8 @@ pi 工作状态同步（对象同步层）：把 `~/.pi/agent` 及周边运行�
 分发形态：**单一 git 仓 + 单一 npm 包 `pi-workspace-sync`**，CLI 名 `pws`（长别名 `pi-workspace-sync`）。
 内部仍按职责分目录，但不再拆分子仓/子包。
 
+只想在另一台机器续聊？先评估 [@brglng/pi-session-sync 0.6.1](https://www.npmjs.com/package/@brglng/pi-session-sync/v/0.6.1)（双向同步会话与任务文件，可能传播删除）或 [@singh-gur/pi-session-sync 0.2.1](https://www.npmjs.com/package/@singh-gur/pi-session-sync/v/0.2.1)（手选会话，通过私有 Git 仓库传输）。两者都处理会话原文，先用独立目录和合成会话试跑，勿把原文放进本工具的数据仓。要跨设备查看任务、租约和会话索引，且不写回宿主，才用 `pws`。
+
 ## 目录布局
 
 | 目录 | 角色 |
@@ -36,7 +38,9 @@ pws selftest                              # 本地夹具自检（无网络）
 
 **旧脚本迁移**：未知长选项和多余位置参数在执行前返回 2。请移除旧 Relay 选项（如 `--role`、`--peer`、`--enable`、`--inject-mustdo`），按 `pws --help` 更新命令。`--no-pull` 没有等价替换；只有确实要同时禁用拉取和推送时才用 `pws sync --no-net`。
 
-`pws init --install --dry-run` 只打印模板，周期取 `[schedule].sync_every_min`，入口可用 `--entry` 指定。旧 `[schedule]` 的 `role`、`entry`、`unit_dir`、`save_every_min` 等只在 `doctor` 提示弃用，不参与调度；单元目录仍按 `--unit-dir`、`PWS_UNIT_DIR`、`PI_RELAY_UNIT_DIR` 的顺序解析。
+`pws init --install --dry-run` 只打印模板，由 systemd 定时执行一次 `pws sync`。旧单元可移除 `ExecStartPre=… pullself`：它按 Git 跟踪分支预拉取，`sync` 自己会按 `[data]` 的 `remote` 和 `branch` 在锁内拉取。两者不一致时先核对分支。`pullself` 命令仍可用，本包不会改写已安装的单元。
+
+周期取 `[schedule].sync_every_min`，入口可用 `--entry` 指定。旧 `[schedule]` 的 `role`、`entry`、`unit_dir`、`save_every_min` 等只在 `doctor` 提示弃用，不参与调度；单元目录仍按 `--unit-dir`、`PWS_UNIT_DIR`、`PI_RELAY_UNIT_DIR` 的顺序解析。
 
 ## 数据仓权威内容与本机派生视图
 
@@ -59,10 +63,13 @@ pws selftest                              # 本地夹具自检（无网络）
 
 ## 完整快照、删除语义与源契约
 
+`sync` 的退出码表示同步流程结果，不保证每个源都采集成功。文本模式会提示 `partial`、`error` 和 `unsupported` 的来源；自动化请同时检查 `--json` 的 `adapter_status` 和 `errors`。
+
 - 每个 adapter 的 `collect()` 结果带 `kindStatus`/`completeKinds`/`errors`，区分 `complete`（有效且完整）、`partial`（截断、受限或有坏记录）、`missing`（源路径不存在）、`error`（权限/损坏/读取失败）与 `unsupported`（未知源 schema）。`toObjects()` 仍返回对象数组以兼容旧调用。
 - 只有 `complete` 的 kind 才与本设备已提交的观测集合比较：本轮完整集合中消失的 key 会生成 `tombstone: true`、`rev.deleted: true`、`rev.baseHash` 指向旧版本的删除/失效对象并写入本设备命名空间；第二次无变化同步写入 0、不推进 manifest 水位。非完整的 kind 不推断删除，也不阻塞其它完整来源。
 - `partial` 仍按正常增量规则写入本轮采到的合法对象，包括同键更新；未采到或跳过的旧键保持原样。例如 `handoffs.json` 的 `links` 中 A 有更新、B 为 `null`、C 不见了，则更新 A，报告坏项并保留 B、C。字典用非空键，数组项须有 `id` 或 `linkId`，不用下标造键；完整的 `{}` 或 `[]` 才表示链接集合为空。
 - 合并层按既有策略消费 tombstone：LWW/or-set/append-only 取更新修订的 tombstone（view 标 `deleted: true`、`value: null`）；device-scoped 移除该设备旧条目；CAS 把 tombstone 作为终态删除修订参与冲突记录；租约 OR-Set+TTL 跳过失效声明，全为 tombstone 时清空 `declarations`/`owner`。空有效源集合（例如 next 目录存在但无标记）会删除旧视图对象；源目录/DB 根本不存在则保持旧对象不猜测删除。
+- taskboard 采集只用 Node 内置的 [node:sqlite](https://nodejs.org/api/sqlite.html)，在同一个只读事务中读取版本、表结构、任务、租约与依赖。禁用该模块或打开失败时报告 `error`，保留旧对象，不再用外部 `sqlite3` 重读。其他适配器可继续采集。
 - taskboard adapter 校验源 SQLite `PRAGMA user_version` 并声明支持范围（见 protocol 的 `TASKBOARD_SOURCE_SCHEMA`，当前 0–11；v10 的回调发件箱不采集，v11 的 `tasks.model` 按任务字段采集，0 表示未写版本的旧库），同时核对已知列。即使是空表也必须有键列 `tasks.id`、`leases.task_id`、`task_deps.task_id` 和 `task_deps.depends_on`，不要求旧库具备所有可选列。未知版本返回 `unsupported`；缺表、缺键列或出现未知列时对应表报错，同库其它表按 `partial` 处理，三个 kind 都不推断删除。租约按 `expires_at` 与构建时的 `now` 展示 `active`/`validity`（过期或缺失到期时间均不活跃）；同步层不回收、不写回任务板 DB。
 - `sync --dry-run` 只报告拟写入/拟删除数量，不落 tombstone、不改 manifest 水位、不改 views；`sync --json` 输出包含 `errors`、`adapter_status`、`deleted`/`deleted_keys`（以及 `views_dir` 指向本机视图目录）。新增 `rev.deleted` 为可选兼容字段，v1 对象信封与旧对象读取不变。
 

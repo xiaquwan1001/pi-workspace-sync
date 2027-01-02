@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { EXIT, WRITABLE_KINDS, validateObject } from '../../protocol/index.mjs';
-import { assertSafeDeviceId, git, isDir, readJson } from '../util.mjs';
+import { assertSafeDeviceId, isDir, readJson } from '../util.mjs';
+import { remoteNames } from '../gitops.mjs';
 import { DATA_REPO_WRITE_LOCK, journal, withLock } from '../locks.mjs';
 import { commitOwn, deviceWriteError, emptyObjects } from '../publish.mjs';
 import { pullForSync, pushWithRetries } from '../sync-remote.mjs';
@@ -192,12 +193,6 @@ function isGitRepo(repoRoot) {
   return isDir(path.join(repoRoot, '.git'));
 }
 
-function remoteNameList(repoRoot) {
-  const r = git(repoRoot, ['remote'], { timeout: 20000 });
-  if (r.rc !== 0) return [];
-  return r.out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-}
-
 function planObjectWrites(repoRoot, deviceId, objects, maxBytes) {
   let wouldWrite = 0;
   let unchanged = 0;
@@ -265,7 +260,7 @@ export async function syncEngine({
 
   return withLock(stateDir, DATA_REPO_WRITE_LOCK, 'sync', async () => {
     const gitRepo = isGitRepo(repoRoot);
-    const remotes = gitRepo ? remoteNameList(repoRoot) : [];
+    const remotes = gitRepo ? remoteNames(repoRoot) : [];
     const hasRemote = remotes.includes(remote);
 
     // 1) pull 后再读水位，避免旧副本用拉取前的 manifest/epoch 覆盖刚取回的进度。

@@ -591,6 +591,40 @@ test('taskboard schema 版本声明/未知版本保持旧对象且空结果不�
   }
 });
 
+test('taskboard 同轮读取同一份 WAL 快照，下一轮才看到并发提交的租约', { skip: !hasSqlite }, async (t) => {
+  const root = tmpRoot('wal');
+  try {
+    const dbPath = path.join(root, 'board.db');
+    createBoardDb(dbPath);
+    withDb(dbPath, (db) => db.exec('PRAGMA journal_mode = WAL'));
+    const ctx = { roots: { home: root, taskboardDb: dbPath }, deviceId: 'dev-a' };
+    // 在 tasks 数据读取完、开始查询 leases 时由另一连接原子写入一对记录。
+    const prepare = DatabaseSync.prototype.prepare;
+    let committed = false;
+    t.mock.method(DatabaseSync.prototype, 'prepare', function (sql, ...args) {
+      if (!committed && /FROM leases\b/i.test(sql)) {
+        withDb(dbPath, (db) => {
+          db.exec('BEGIN');
+          insertTask(db, { id: 't-new' });
+          insertLease(db, { task_id: 't-new' });
+          db.exec('COMMIT');
+        });
+        committed = true;
+      }
+      return prepare.call(this, sql, ...args);
+    });
+    const first = await taskboard.collect(ctx);
+    assert.equal(committed, true);
+    assert.equal(first.status, 'complete');
+    assert.deepEqual(first.objects, []);
+    const next = await taskboard.collect(ctx);
+    assert.equal(next.status, 'complete');
+    assert.deepEqual(next.objects.map((o) => o.kind).sort(), ['taskboard.lease', 'taskboard.task']);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('taskboard v11 只读采集 tasks.model，不采集回调发件箱且不改写 DB', { skip: !hasSqlite }, async () => {
   const root = tmpRoot('schema-v11');
   try {

@@ -1,11 +1,11 @@
 // taskboard → taskboard.task / taskboard.lease / taskboard.dep（只读 SQLite，不复制不改写）。
-// 源：~/.pi/agent/state/taskboard/board.db（node:sqlite readOnly，失败回退 sqlite3 -readonly）。
+// 源：~/.pi/agent/state/taskboard/board.db（node:sqlite 单次只读快照）。
 // 源契约：校验 PRAGMA user_version 在声明支持范围内，并核对已知 schema 列；未知版本/未知列报错且不删既有对象。
 import path from 'node:path';
 import {
   checkPath, makeEnvelope, noteType, nowOf, resolveLimits, resolveRoots,
 } from '../lib/scan.mjs';
-import { querySqliteReadOnly } from '../lib/sqlite.mjs';
+import { withReadOnlySnapshot } from '../lib/sqlite.mjs';
 import { TASKBOARD_SOURCE_SCHEMA } from '../../protocol/index.mjs';
 import { COLLECTION_STATUS, buildCollection, collectionError, kindStatus } from '../lib/collect.mjs';
 
@@ -96,10 +96,9 @@ export async function listLocal(ctx = {}) {
   }];
 }
 
-async function tableInfo(dbPath, { table, known, required }) {
-  const res = await querySqliteReadOnly(dbPath, `PRAGMA table_info(${table})`);
-  if (!res.ok) return { ok: false, reason: 'query-error', error: res.error || 'query failed' };
-  const cols = res.rows.map((row) => String(row?.name ?? '')).filter(Boolean);
+function readTable(db, { table, known, required }, rowCap) {
+  const info = db.prepare(`PRAGMA table_info(${table})`).all();
+  const cols = info.map((row) => row.name);
   if (!cols.length) return { ok: false, reason: 'missing-table', error: `missing table: ${table}` };
   // 空表也要能确定对象键；旧库允许缺少非键列。
   const missing = required.filter((col) => !cols.includes(col));
@@ -110,7 +109,20 @@ async function tableInfo(dbPath, { table, known, required }) {
   if (unknown.length) {
     return { ok: false, reason: 'unknown-columns', error: `unknown columns in ${table}: ${unknown.join(', ')}` };
   }
-  return { ok: true, columns: cols };
+  return { ok: true, rows: db.prepare(`SELECT * FROM ${table} LIMIT ?`).all(rowCap) };
+}
+
+function readBoard(db, rowCap) {
+  const version = db.prepare('PRAGMA user_version').get()?.user_version;
+  if (!SUPPORTED_SCHEMA_VERSIONS.includes(version)) return { version };
+  const tables = TABLE_SPECS.map((spec) => {
+    try {
+      return readTable(db, spec, rowCap);
+    } catch (err) {
+      return { ok: false, reason: 'query-error', error: String(err.message).slice(0, 160) };
+    }
+  });
+  return { version, tables };
 }
 
 export async function collect(ctx = {}) {
@@ -133,50 +145,30 @@ export async function collect(ctx = {}) {
     if (chk.reason === 'missing') return failAll(COLLECTION_STATUS.MISSING, 'missing', null);
     return failAll(COLLECTION_STATUS.ERROR, chk.reason, `taskboard source unavailable: ${chk.reason}`);
   }
-  const dbPath = chk.abs;
-
-  let versionRes;
+  const rowCap = Math.max(1, Math.floor(Number(limits.taskboardRowCap) || 5000));
+  let snapshot;
   try {
-    versionRes = await querySqliteReadOnly(dbPath, 'PRAGMA user_version');
+    snapshot = await withReadOnlySnapshot(chk.abs, (db) => readBoard(db, rowCap));
   } catch (err) {
-    return failAll(COLLECTION_STATUS.ERROR, 'query-error', `taskboard schema query failed: ${String(err?.message || err).slice(0, 160)}`);
+    return failAll(COLLECTION_STATUS.ERROR, 'query-error', `taskboard snapshot failed: ${String(err?.message || err).slice(0, 160)}`);
   }
-  if (!versionRes.ok) {
-    return failAll(COLLECTION_STATUS.ERROR, 'query-error', `taskboard schema query failed: ${String(versionRes.error || '').slice(0, 160)}`);
-  }
-  const rawVersion = versionRes.rows?.[0]?.user_version ?? 0;
-  const schemaVersion = Number(rawVersion);
-  if (!Number.isInteger(schemaVersion) || !SUPPORTED_SCHEMA_VERSIONS.includes(schemaVersion)) {
+  if (!snapshot.tables) {
     return failAll(
       COLLECTION_STATUS.UNSUPPORTED,
       'unsupported-schema',
-      `unsupported schema version ${JSON.stringify(rawVersion)} for taskboard (supported: ${SUPPORTED_SCHEMA_VERSIONS.join(', ')})`,
+      `unsupported schema version ${JSON.stringify(snapshot.version)} for taskboard (supported: ${SUPPORTED_SCHEMA_VERSIONS.join(', ')})`,
     );
   }
 
-  const rowCap = Math.max(1, Math.floor(Number(limits.taskboardRowCap) || 5000));
   const tableRows = {};
   let tableFailure = false;
-  for (const spec of TABLE_SPECS) {
-    const info = await tableInfo(dbPath, spec);
-    if (!info.ok) {
-      tableFailure = true;
-      noteType(ctx);
-      errors.push(collectionError(id, spec.kind, info.reason, `${spec.table}: ${info.error}`));
-      statuses[spec.kind] = kindStatus(COLLECTION_STATUS.ERROR, { reason: info.reason });
-      continue;
-    }
-    let res;
-    try {
-      res = await querySqliteReadOnly(dbPath, `SELECT * FROM ${spec.table} LIMIT ${rowCap}`);
-    } catch (err) {
-      res = { ok: false, rows: [], error: String(err?.message || err) };
-    }
+  for (const [i, spec] of TABLE_SPECS.entries()) {
+    const res = snapshot.tables[i];
     if (!res.ok) {
       tableFailure = true;
       noteType(ctx);
-      errors.push(collectionError(id, spec.kind, 'query-error', `${spec.table}: ${String(res.error || 'query failed').slice(0, 160)}`));
-      statuses[spec.kind] = kindStatus(COLLECTION_STATUS.ERROR, { reason: 'query-error' });
+      errors.push(collectionError(id, spec.kind, res.reason, `${spec.table}: ${res.error}`));
+      statuses[spec.kind] = kindStatus(COLLECTION_STATUS.ERROR, { reason: res.reason });
       continue;
     }
     const problems = [];

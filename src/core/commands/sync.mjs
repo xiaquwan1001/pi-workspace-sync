@@ -22,7 +22,11 @@ export async function runSync({
     if (args.json) {
       say(JSON.stringify(res, null, 1));
     } else if (!quiet) {
-      const tag = res.dry_run ? 'DRY' : (res.degraded ? 'DEGRADED' : 'OK');
+      const incomplete = Object.entries(res.adapter_status)
+        .filter(([, info]) => ['partial', 'error', 'unsupported'].includes(info.status))
+        .map(([id, info]) => id + '=' + info.status);
+      const tag = res.dry_run ? 'DRY' : res.degraded ? 'DEGRADED' : incomplete.length ? 'PARTIAL' : 'OK';
+      if (incomplete.length) warn('采集不完整：' + incomplete.join(', ') + '；详情见 sync --json');
       say(`${tag} sync device=${res.device_id} written=${res.written} views=${res.views_written} `
         + `conflicts=${res.conflicts.length} seq=${res.manifest.after} pull=${res.pull?.rc ?? '-'} push=${res.push?.rc ?? '-'}`);
       if (res.degraded) say(`sync 降级：本地进度已保留（push=${res.push?.detail || res.pull?.detail || ''}）`);

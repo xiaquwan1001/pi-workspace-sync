@@ -42,7 +42,7 @@ function usage() {
   import     只读镜像：--dry-run 预览目标，正式导入一律拒绝
   resolve    查看/裁决 views 冲突（--list / --pick <local|remote|hash>）
   rebuild    从 objects/ 重新计算 views/ 与冲突清单（--kind 限定）
-  pullself   仅拉取共享数据仓（供定时器）
+  pullself   按 Git 跟踪分支仅快进拉取（旧单元兼容；定时同步只需 sync）
   selftest   本地夹具自检（无网络）
 
 通用选项:

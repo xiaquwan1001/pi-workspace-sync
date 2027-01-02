@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { KINDS } from '../protocol/index.mjs';
 import { assertSafeDeviceId, git, isDir } from './util.mjs';
-import { currentBranch } from './gitops.mjs';
+import { currentBranch, remoteNames } from './gitops.mjs';
 import { pushWithRetries } from './sync-remote.mjs';
 import { DATA_REPO_WRITE_LOCK, withLock } from './locks.mjs';
 
@@ -108,10 +108,7 @@ function publishLocked(cfgCtx, message, { dry = false } = {}) {
   const branch = currentBranch(root);
   if (!branch) return { rc: 1, error: '数据仓不在分支上，跳过发布' };
   const remote = cfgCtx.config.data?.remote || 'origin';
-  const remotes = git(root, ['remote'], { timeout: 20000 });
-  const names = remotes.rc === 0
-    ? remotes.out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
-    : [];
+  const names = remoteNames(root);
   if (!names.includes(remote)) {
     return { rc: 2, error: `data.remote "${remote}" 在 ${root} 中不存在（现有 remote: ${names.join(', ') || '无'}）` };
   }

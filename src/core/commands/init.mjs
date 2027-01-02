@@ -102,7 +102,6 @@ function serviceText({ desc, entry, args, workingDir, host }) {
     'Type=oneshot',
     `Environment=PWS_HOST=${host}`,
     `WorkingDirectory=${workingDir}`,
-    `ExecStartPre=-${quoteExec(entry)} pullself`,
     `ExecStart=${quoteExec(entry)} ${args}`,
     'Nice=10',
     '',

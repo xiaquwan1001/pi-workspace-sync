@@ -190,13 +190,38 @@ test('init --install --dry-run 打印 pws-*.timer 单元且不写单元文件', 
   assert.equal(rc, 0, err);
   assert.ok(out.includes('pws-sync.service'));
   assert.ok(out.includes('pws-sync.timer'));
-  assert.match(out, /ExecStart=.*sync/);
-  assert.match(out, /ExecStartPre=.*pullself/);
+  assert.equal(out.match(/^ExecStart=/gm)?.length, 1);
+  assert.match(out, /^ExecStart=.* sync$/m);
+  assert.doesNotMatch(out, /ExecStartPre=|pullself/);
   assert.match(out, /Environment=PWS_HOST=/);
   assert.equal(fs.existsSync(path.join(home, '.config', 'systemd', 'user', 'pws-sync.service')), false);
   const parsed = JSON.parse((await runCli(['init', '--install', '--dry-run', '--json'], home)).out);
   assert.equal(parsed.install.print_only, true);
   assert.equal(parsed.install.units[0].name, 'pws-sync');
+});
+
+test('sync 禁用 node:sqlite 时标明采集不完整，不调用外部 sqlite3', (t) => {
+  const home = tmpHome('no-sqlite');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const dir = path.join(home, '.pi', 'agent', 'state', 'taskboard');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'board.db'), '');
+  fs.writeFileSync(path.join(home, 'sqlite3'), '#!/bin/sh\n: > "$HOME/cli-called"\n', { mode: 0o755 });
+  const run = (...args) => spawnSync(process.execPath, [
+    '--no-experimental-sqlite', path.join(import.meta.dirname, '../bin/pws.mjs'),
+    'sync', '--no-net', '--adapter', 'taskboard', ...args,
+  ], { env: { HOME: home, PATH: home, PWS_DEVICE_ID: 'dev-a' }, encoding: 'utf8', timeout: 10000 });
+  const text = run();
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, /^PARTIAL sync /);
+  assert.match(text.stderr, /taskboard=error/);
+  const json = run('--json');
+  assert.equal(json.status, 0, json.stderr);
+  const result = JSON.parse(json.stdout);
+  assert.equal(result.adapter_status.taskboard.status, 'error');
+  assert.deepEqual(result.complete_kinds, []);
+  assert.equal(result.deleted, 0);
+  assert.equal(fs.existsSync(path.join(home, 'cli-called')), false);
 });
 
 test('doctor --json 输出 device/四分离路径/legacy 与体检项', async () => {
