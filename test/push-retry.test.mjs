@@ -10,29 +10,35 @@ import { core } from '../index.mjs';
 const branch = 'sync/v1';
 const epoch = 'sync/epoch-dev-a.json';
 
-function fixture(t, { race = false, reject = false, transient = false, cloneConfig = [] } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pws-push-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  // 仅夹具造提交时指定身份，不给被测的 pull --rebase 注入开发机身份。
-  for (const [name, value] of Object.entries({
-    GIT_ALLOW_PROTOCOL: 'file', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(root, 'global.gitconfig'),
-    GIT_CONFIG: undefined, GIT_CONFIG_COUNT: undefined, GIT_CONFIG_PARAMETERS: undefined, EMAIL: undefined,
-    GIT_AUTHOR_NAME: undefined, GIT_AUTHOR_EMAIL: undefined,
-    GIT_COMMITTER_NAME: undefined, GIT_COMMITTER_EMAIL: undefined,
-  })) {
+function setEnv(t, values) {
+  for (const [name, value] of Object.entries(values)) {
     const prev = process.env[name];
     if (value === undefined) delete process.env[name]; else process.env[name] = value;
     t.after(() => { if (prev === undefined) delete process.env[name]; else process.env[name] = prev; });
   }
+}
+
+function fixture(t, { empty = false, race = false, reject = false, transient = false, cloneConfig = [] } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pws-push-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // 仅夹具造提交时指定身份，不给被测的 pull --rebase 注入开发机身份。
+  setEnv(t, {
+    GIT_ALLOW_PROTOCOL: 'file', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(root, 'global.gitconfig'),
+    GIT_CONFIG: undefined, GIT_CONFIG_COUNT: undefined, GIT_CONFIG_PARAMETERS: undefined, EMAIL: undefined,
+    GIT_AUTHOR_NAME: undefined, GIT_AUTHOR_EMAIL: undefined,
+    GIT_COMMITTER_NAME: undefined, GIT_COMMITTER_EMAIL: undefined,
+  });
   const git = (dir, ...args) => execFileSync('git', ['-C', path.join(root, dir), ...args], {
     encoding: 'utf8', timeout: 30000, stdio: 'pipe',
   }).trim();
   const commit = (dir, ...args) => git(dir, '-c', `user.name=${dir}`, '-c', `user.email=${dir}@localhost`,
     'commit', '-q', ...args);
   git('.', 'init', '-q', '--bare', '-b', branch, 'remote.git');
-  git('.', 'clone', '-q', 'remote.git', 'peer');
-  commit('peer', '-m', 'initial', '--allow-empty');
-  git('peer', 'push', '-q', 'origin', 'HEAD');
+  if (!empty) {
+    git('.', 'clone', '-q', 'remote.git', 'peer');
+    commit('peer', '-m', 'initial', '--allow-empty');
+    git('peer', 'push', '-q', 'origin', 'HEAD');
+  }
   git('.', 'clone', '-q', ...cloneConfig.flatMap((entry) => ['-c', entry]), 'remote.git', 'device');
   const repo = path.join(root, 'device');
   const cfgCtx = {
@@ -63,7 +69,7 @@ function fixture(t, { race = false, reject = false, transient = false, cloneConf
     assert.equal(result.then, undefined, 'publishData 必须同步返回');
     return result;
   };
-  return { root, repo, cfgCtx, git, commit, run, head, remote, pushes };
+  return { root, repo, cfgCtx, git, commit, hook, run, head, remote, pushes };
 }
 
 function diverge(f, peerPath) {
@@ -77,6 +83,41 @@ function diverge(f, peerPath) {
 }
 
 for (const mode of ['sync', 'publish']) {
+  for (const staged of [false, true]) {
+    const op = staged ? 'fetch' : 'pull';
+    test(`${mode}：中文环境下 ${op} 识别空远端，首次推送只发布本设备内容`, async (t) => {
+      const f = fixture(t, { empty: true });
+      const other = path.join(f.repo, 'other');
+      if (staged) {
+        fs.writeFileSync(other, 'index');
+        f.git('device', 'add', '--', 'other');
+        fs.writeFileSync(other, 'worktree');
+      }
+      // 透明转发给真实 Git；即使机器没有中文翻译，也能验证用于解析 stderr 的子进程环境。
+      f.hook('git', `
+        case "$3" in
+          pull|fetch) echo "$3:$LC_ALL" >> "$2/.git/pull-locales" ;;
+        esac
+        PATH=\${PATH#*:} exec git "$@"`);
+      setEnv(t, { LC_ALL: 'zh_CN.UTF-8', PATH: `${f.root}${path.delimiter}${process.env.PATH}` });
+      const res = mode === 'sync' ? await core.syncEngine({ cfgCtx: f.cfgCtx, adapters: [] }) : f.run(mode);
+      assert.equal(res.rc, 0, res.pull?.detail ?? res.detail);
+      if (mode === 'sync') assert.equal(res.pull.reason, 'remote-ref-missing');
+      const locales = fs.readFileSync(path.join(f.repo, '.git', 'pull-locales'), 'utf8').trim().split('\n');
+      assert.deepEqual([...new Set(locales)], [`${op}:C`]);
+      assert.equal(process.env.LC_ALL, 'zh_CN.UTF-8');
+      assert.equal(f.pushes(), 1);
+      assert.equal(f.remote(), f.head());
+      assert.equal(f.git('remote.git', 'show', `${branch}:${epoch}`), '{"epoch":1}');
+      assert.equal(fs.existsSync(path.join(f.cfgCtx.paths.stateDir, 'sync.lock')), false);
+      if (staged) {
+        assert.equal(f.git('remote.git', 'ls-tree', branch, '--', 'other'), '');
+        assert.equal(f.git('device', 'show', ':other'), 'index');
+        assert.equal(fs.readFileSync(other, 'utf8'), 'worktree');
+      }
+    });
+  }
+
   for (const [label, cloneConfig, committer, env] of [
     ['无身份', [], 'pi-workspace-sync <pws@localhost>'],
     ['已配置身份', ['user.name=operator', 'user.email=op@localhost'], 'operator <op@localhost>'],

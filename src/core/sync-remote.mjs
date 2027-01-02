@@ -22,7 +22,8 @@ export function pullForSync(root, remote, branch) {
   const staged = git(root, ['diff', '--cached', '--quiet', '--ita-visible-in-index']);
   if (staged.rc > 1) return { rc: staged.rc, detail: '无法检查暂存区' };
   const args = staged.rc === 1 ? ['fetch'] : ['pull', '--no-rebase', '--ff-only', '--no-autostash'];
-  const ff = git(root, [...args, '--quiet', remote, branch], { timeout: 120000 });
+  // 仅对要解析缺失引用诊断的 pull/fetch 固定语言。
+  const ff = git(root, [...args, '--quiet', remote, branch], { timeout: 120000, env: { LC_ALL: 'C' } });
   if (/couldn't find remote ref/i.test(ff.err)) return { rc: 0, skipped: true, reason: 'remote-ref-missing' };
   if (staged.rc === 1) {
     if (ff.rc !== 0) return { rc: ff.rc, detail: ff.err.trim().slice(-400) };
