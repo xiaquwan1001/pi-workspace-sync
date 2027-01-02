@@ -257,7 +257,8 @@ export function loadConfig({
   // 环境变量：旧映射只读兼容，PWS_* 覆盖旧映射（正式优先）。
   const applyEnvMap = (map) => {
     for (const [envName, dotted] of Object.entries(map)) {
-      if (dotted === 'config.file' || dotted === 'config.dir') continue;
+      // 路径覆盖单独解析；不要把有效的 PWS_UNIT_DIR 变成旧 [schedule].unit_dir 配置。
+      if (dotted === 'config.file' || dotted === 'config.dir' || dotted === 'schedule.unit_dir') continue;
       const raw = env[envName];
       if (raw === undefined || raw === '') continue;
       const value = coerceEnvValue(envName, raw, getPath(cfg, dotted));

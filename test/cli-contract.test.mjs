@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -28,7 +29,7 @@ async function runCli(argv, home, extraEnv = {}) {
   return { rc, out: out.join('\n'), err: errs.join('\n') };
 }
 
-test('parseArgv: v2 选项与旧选项兼容解析', () => {
+test('parseArgv: v2 选项与过滤器别名', () => {
   const a = parseArgv([
     'sync', '--kind', 'auto.next', '--adapter', 'auto-next',
     '--pull-only', '--push-only', '--no-net', '--list', '--all',
@@ -49,16 +50,57 @@ test('parseArgv: v2 选项与旧选项兼容解析', () => {
   assert.equal(a.dryRun, true);
   assert.equal(a.json, true);
 
-  const b = parseArgv(['init', '--dry-run', '--config-dir', '/tmp/c', '--host', 'pc', '--install', '--role', 'peer']);
+  const b = parseArgv(['init', '--dry-run', '--config-dir', '/tmp/c', '--host', 'pc', '--install', '--entry', 'custom-pws']);
   assert.equal(b.dryRun, true);
   assert.equal(b.configDir, '/tmp/c');
   assert.equal(b.host, 'pc');
   assert.equal(b.install, true);
-  assert.equal(b.role, 'peer');
+  assert.equal(b.entry, 'custom-pws');
+  assert.equal(parseArgv(['sync', '--adapters=auto-next']).adapters, 'auto-next');
+  assert.equal(parseArgv(['import', '--kinds', 'auto.next', '--keys=k1']).keys, 'k1');
   assert.equal(parseArgv(['status', '--pull']).pull, true);
   assert.equal(parseArgv(['status']).dryRun, undefined);
 
   assert.throws(() => parseArgv(['resolve', '--pick']), /缺少值/);
+  assert.throws(() => parseArgv(['sync', '--kind', '--no-pull']), /缺少值/);
+  assert.throws(() => parseArgv(['sync', '--', '--no-pull']), /位置参数/);
+});
+
+test('旧 Relay 和未知长选项在读取配置前拒绝，包括内联值', async (t) => {
+  const home = tmpHome('removed-options');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  for (const opt of [
+    '--auto', '--publish', '--github', '--probe', '--raise-cap', '--no-pull', '--inject-mustdo',
+    '--no-night', '--with-sync', '--enable', '--role', '--reason', '--repo', '--lane', '--window',
+    '--limit', '--only', '--peer', '--unknown-option',
+  ]) {
+    const res = await runCli(['init', '--install', opt], home, { PWS_CONFIG: path.join(home, 'missing') });
+    assert.equal(res.rc, 2, opt);
+    assert.ok(res.err.includes(opt), res.err);
+    assert.match(res.err, /Relay.*pws --help/);
+    assert.throws(() => parseArgv([`${opt}=false`, 'sync']), /Relay/);
+  }
+  assert.deepEqual(fs.readdirSync(home), []);
+});
+
+test('sync 拒绝 --no-pull 和 --inject-mustdo，不写文件也不调 git', (t) => {
+  const home = tmpHome('relay-no-io');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const repo = path.join(home, 'repo');
+  fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'git'), '#!/bin/sh\n: > "$HOME/git-called"\nexit 1\n', { mode: 0o755 });
+  const env = { HOME: home, PATH: home, PWS_DEVICE_ID: 'dev-a', PWS_SYNC_DATA_DIR: repo };
+  const before = fs.readdirSync(home, { recursive: true }).sort();
+  for (const opt of ['--no-pull', '--inject-mustdo=true']) {
+    const res = spawnSync(process.execPath, [path.join(import.meta.dirname, '../bin/pws.mjs'), 'sync', opt], {
+      env, encoding: 'utf8', timeout: 10000,
+    });
+    assert.equal(res.status, 2, res.stderr);
+    assert.equal(res.stdout, '');
+    assert.match(res.stderr, /Relay/);
+    if (opt === '--no-pull') assert.match(res.stderr, /拉取和推送.*--no-net/);
+    assert.deepEqual(fs.readdirSync(home, { recursive: true }).sort(), before);
+  }
 });
 
 test('--help 定位「pi 工作状态同步」并列出 v2 命令与选项（无 relay 命令）', async () => {
@@ -215,6 +257,11 @@ test('doctor 读旧配置时标 legacy_config_migration=false 且列出 deprecat
     'aliases = []',
     '[save]',
     'max_file_mb = 10',
+    '[schedule]',
+    'role = "peer"',
+    'entry = "old-relay"',
+    'save_every_min = 42',
+    'sync_every_min = 17',
     '',
   ].join('\n'));
   const { rc, out } = await runCli(['doctor', '--json'], home);
@@ -226,6 +273,14 @@ test('doctor 读旧配置时标 legacy_config_migration=false 且列出 deprecat
   assert.ok(doc.deprecated.includes('deprecated key: hosts'));
   assert.ok(doc.deprecated.includes('deprecated key: save.max_file_mb'));
   assert.equal(doc.checks.find((c) => c.name === 'config_deprecated').ok, false);
+  assert.deepEqual(doc.validation.warnings.filter((w) => w.includes('schedule.')), [
+    'deprecated key: schedule.role', 'deprecated key: schedule.entry', 'deprecated key: schedule.save_every_min',
+  ]);
+  const units = await runCli(['init', '--install', '-n', '--entry', 'custom-pws'], home);
+  assert.equal(units.rc, 0, units.err);
+  assert.match(units.out, /ExecStart=custom-pws sync/);
+  assert.match(units.out, /OnCalendar=\*:0\/17/);
+  assert.doesNotMatch(units.out, /old-relay/);
 });
 
 test('status --json 纯本地输出 objects/manifests/devices/conflicts/legacy（无 hub/peer）', async () => {
@@ -290,18 +345,43 @@ test('status --json 在无数据仓/无目录时不报错', async () => {
   assert.equal(st.legacy.readable, false);
 });
 
-test('import 非 dry-run 拒绝写回（rc=1 refused）', async () => {
+test('writeback.allow 非空仍发布只读能力，import 只预览、正式拒绝且不改宿主', async (t) => {
   const home = tmpHome('import-refused');
-  await runCli(['init', '--json'], home);
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const cfgDir = path.join(home, '.config', 'pi-workspace-sync');
+  fs.mkdirSync(cfgDir, { recursive: true });
+  fs.writeFileSync(path.join(cfgDir, 'config.toml'), '[device]\nid = "dev-a"\n[writeback]\nallow = ["auto.next"]\n');
+  const init = JSON.parse((await runCli(['init', '--json'], home)).out);
+  const target = path.join(home, '.pi', 'agent', 'state', 'auto', 'next', 'item.json');
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, '{"next":"source"}');
+  const manifest = path.join(init.data_dir, 'sync', 'manifest-dev-a.json');
+  fs.writeFileSync(manifest, JSON.stringify({ capabilities: { writeback: true } }));
+  const sync = await runCli(['sync', '--no-net', '--adapter', 'auto-next', '--json'], home);
+  assert.equal(sync.rc, 0, sync.err || sync.out);
+  assert.equal(JSON.parse(sync.out).no_net, true);
+  assert.equal(JSON.parse(fs.readFileSync(manifest)).capabilities.writeback, false);
+
+  const local = '{"next":"keep-local"}';
+  fs.writeFileSync(target, local);
   const { rc, out } = await runCli(['import', '--json'], home);
   assert.equal(rc, 1);
   const res = JSON.parse(out);
   assert.equal(res.ok, false);
   assert.equal(res.refused, true);
   assert.match(String(res.reason), /read-only-mirror/);
+  assert.equal(fs.readFileSync(target, 'utf8'), local);
 
   const dry = await runCli(['import', '--dry-run', '--json'], home);
   assert.equal(dry.rc, 0);
   const dryRes = JSON.parse(dry.out);
-  assert.ok(Array.isArray(dryRes.would_apply));
+  assert.equal(dryRes.dry_run, true);
+  assert.equal(dryRes.refused, false);
+  for (const payload of [res, dryRes]) {
+    assert.deepEqual(payload.writableKinds, []);
+    assert.equal(payload.would_apply.length, 1);
+    assert.equal(payload.would_apply[0].target, target);
+    assert.equal(payload.would_apply[0].writable, false);
+  }
+  assert.equal(fs.readFileSync(target, 'utf8'), local);
 });

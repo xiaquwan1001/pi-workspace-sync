@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import manifest from '../package.json' with { type: 'json' };
-import { COMMANDS, PROTOCOL_VERSION, validateConfig } from '../src/protocol/index.mjs';
+import { PROTOCOL_VERSION } from '../src/protocol/index.mjs';
 import { ConfigError, loadConfig } from '../src/core/config.mjs';
 import { runSelftest } from '../src/core/selftest.mjs';
 import { runStatus } from '../src/core/commands/status.mjs';
@@ -39,7 +39,7 @@ function usage() {
   status     本机同步水位 + 数据仓各设备 object/manifest 计数 + 冲突清单（纯本地；--pull 可选拉仓）
   sync       跑启用 adapter → 对象 → 重建 views → git publish（可 --no-net/--pull-only/--push-only）
   export     导出对象信封（不写数据仓、不联网）
-  import     从对象写回本机（只读镜像：默认拒绝）
+  import     只读镜像：--dry-run 预览目标，正式导入一律拒绝
   resolve    查看/裁决 views 冲突（--list / --pick <local|remote|hash>）
   rebuild    从 objects/ 重新计算 views/ 与冲突清单（--kind 限定）
   pullself   仅拉取共享数据仓（供定时器）
@@ -48,10 +48,10 @@ function usage() {
 通用选项:
   --config <file>  --config-dir <dir>  --json  --dry-run/-n  --quiet
   --host <id>  --state-dir <dir>  --sync-data-dir <dir>  --data-dir <dir>
-  --inbox-dir <dir>  --unit-dir <dir>
+  --inbox-dir <dir>  --unit-dir <dir>  --entry <path>（init --install）
 
 对象同步选项:
-  --kind <kind>  --adapter <id>  --out <dir|->  --from <dir>  --pick <hash|local|remote>
+  --kind <kind>  --key <key>  --adapter <id>  --out <dir|->  --from <dir>  --pick <hash|local|remote>
   --list  --all  --pull  --pull-only  --push-only  --no-net  --force  --install
 `;
 }
@@ -59,15 +59,12 @@ function usage() {
 export function parseArgv(argv) {
   const out = { _: [] };
   const takesValue = new Set([
-    'config', 'config-dir', 'host', 'peer', 'data-dir', 'sync-data-dir', 'state-dir', 'inbox-dir', 'unit-dir',
-    'role', 'reason', 'repo', 'lane', 'window', 'limit', 'only', 'entry',
-    'kind', 'adapter', 'out', 'from', 'pick', 'key',
+    'config', 'config-dir', 'host', 'data-dir', 'sync-data-dir', 'state-dir', 'inbox-dir', 'unit-dir', 'entry',
+    'kind', 'kinds', 'adapter', 'adapters', 'out', 'from', 'pick', 'key', 'keys',
   ]);
   const bools = new Set([
-    'json', 'dry-run', 'quiet', 'force', 'help', 'version', 'pull', 'install', 'enable',
+    'json', 'dry-run', 'quiet', 'force', 'help', 'version', 'pull', 'install',
     'pull-only', 'push-only', 'no-net', 'list', 'all',
-    // 旧选项兼容解析（v2 不再使用）
-    'auto', 'publish', 'github', 'probe', 'raise-cap', 'no-pull', 'inject-mustdo', 'no-night', 'with-sync',
   ]);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -77,34 +74,22 @@ export function parseArgv(argv) {
     if (arg === '--') { out._.push(...argv.slice(i + 1)); break; }
     if (!arg.startsWith('--')) { out._.push(arg); continue; }
     const eq = arg.indexOf('=');
-    const rawKey = eq >= 0 ? arg.slice(2, eq) : arg.slice(2);
+    const key = eq >= 0 ? arg.slice(2, eq) : arg.slice(2);
     const inlineVal = eq >= 0 ? arg.slice(eq + 1) : undefined;
-    const key = rawKey;
-    if (takesValue.has(key)) {
-      const val = inlineVal !== undefined ? inlineVal : argv[++i];
-      if (val === undefined) throw new ConfigError(`选项 --${key} 缺少值`);
-      const camel = key.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-      if (['repo', 'only'].includes(key)) {
-        if (!out[camel]) out[camel] = [];
-        out[camel].push(val);
-      } else {
-        out[camel] = val;
-      }
-      continue;
-    }
     const camel = key.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-    if (bools.has(key)) {
-      out[camel] = inlineVal === undefined ? true : !(inlineVal === '0' || inlineVal === 'false');
-      continue;
+    if (takesValue.has(key)) {
+      if (inlineVal === undefined && (argv[i + 1] === undefined || argv[i + 1].startsWith('--'))) {
+        throw new ConfigError(`选项 --${key} 缺少值`);
+      }
+      out[camel] = inlineVal ?? argv[++i];
+    } else if (bools.has(key)) {
+      out[camel] = inlineVal !== '0' && inlineVal !== 'false';
+    } else {
+      const hint = key === 'no-pull' ? '没有等价替换；仅在同时禁用拉取和推送时使用 pws sync --no-net。' : '';
+      throw new ConfigError(`不支持选项 --${key}。${hint}请移除旧 Relay 参数，按 pws --help 更新命令。`);
     }
-    if (inlineVal !== undefined) { out[camel] = inlineVal; continue; }
-    out[camel] = true;
   }
-  if (out.limit !== undefined && out.limit !== '') {
-    const n = Number(out.limit);
-    if (Number.isNaN(n) || n < 0) throw new ConfigError(`--limit 必须是非负数字：${out.limit}`);
-    out.limit = n;
-  }
+  if (out._.length > 1) throw new ConfigError('命令不接受额外位置参数，请查看 pws --help');
   return out;
 }
 
@@ -132,20 +117,12 @@ export async function main(argv = process.argv.slice(2), { say = console.log, wa
     warn(`未知命令：${command}\n\n${usage()}`);
     return 2;
   }
-  if (COMMANDS[command] === undefined) {
-    // 允许未登记在协议表的子命令继续执行；不阻断（审计由 selftest 负责）
-  }
   let cfgCtx;
   try {
     cfgCtx = loadConfig({ argv: args, env });
   } catch (err) {
     warn(`配置错误：${err.message || err}`);
     return exitCodeOf(err);
-  }
-  const validation = validateConfig(cfgCtx.config);
-  if (!validation.ok) {
-    warn(`配置校验失败：${validation.errors.join('; ')}`);
-    return 2;
   }
   try {
     if (command === 'pullself') {

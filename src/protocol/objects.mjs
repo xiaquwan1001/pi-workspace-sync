@@ -43,6 +43,9 @@ export const KINDS = Object.freeze({
   }),
 });
 
+// import 和同步清单共享同一能力表；配置不能为只读 kind 增加写权限。
+export const WRITABLE_KINDS = Object.freeze(Object.keys(KINDS).filter((kind) => KINDS[kind].canWriteLocal === true));
+
 // 源契约：taskboard SQLite schema 版本（只读适配层声明支持范围，不迁移、不回收）。
 export const TASKBOARD_SOURCE_SCHEMA = Object.freeze({
   id: 'pi-taskboard',

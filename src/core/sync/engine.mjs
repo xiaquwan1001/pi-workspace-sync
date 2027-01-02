@@ -1,7 +1,7 @@
 // sync 引擎：lock → pull → adapters → objects → views → manifest → git add（仅自身路径）→ push（重试/降级）。
 import fs from 'node:fs';
 import path from 'node:path';
-import { EXIT, KINDS, validateObject } from '../../protocol/index.mjs';
+import { EXIT, WRITABLE_KINDS, validateObject } from '../../protocol/index.mjs';
 import { assertSafeDeviceId, git, isDir, readJson } from '../util.mjs';
 import { DATA_REPO_WRITE_LOCK, journal, withLock } from '../locks.mjs';
 import { commitOwn, deviceWriteError, emptyObjects, pullForSync } from '../publish.mjs';
@@ -451,8 +451,7 @@ export async function syncEngine({
           adapterStats: out._adapterStats || {},
           capabilities: {
             blobs: Number(cfg.sync?.max_blob_mb) > 0,
-            writeback: Array.isArray(cfg.writeback?.allow) && cfg.writeback.allow.length > 0,
-            kinds: Object.keys(KINDS).sort(),
+            writeback: WRITABLE_KINDS.length > 0,
           },
           at: nowIso,
         });

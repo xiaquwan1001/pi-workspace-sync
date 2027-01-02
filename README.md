@@ -27,12 +27,16 @@ pws init --install --dry-run              # 打印 pws-*.timer systemd 单元模
 pws doctor --json                         # 打印有效配置、来源、路径与体检项
 pws status                                # 本机同步水位 + 数据仓各设备 object/manifest 计数 + 本机 views/冲突清单（纯本地）
 pws sync                                  # 跑 adapter → 对象 → 本机重建 views → git publish（可 --no-net/--pull-only/--push-only）
-pws export / import / resolve / rebuild   # 对象同步层命令（import 只读镜像默认拒绝；rebuild 重算本机 views/冲突）
+pws export / import / resolve / rebuild   # 对象同步层命令（import 只预览，正式导入一律拒绝；rebuild 重算本机 views/冲突）
 pws selftest                              # 本地夹具自检（无网络）
 ```
 
 配置与数据分离：配置 `~/.config/pi-workspace-sync/config.toml`；数据仓 `~/.local/share/pi-workspace-sync/repo`（分支 `sync/v1`）；状态/锁/journal/冲突/本机派生视图 `~/.local/state/pi-workspace-sync`（视图在其 `views/` 子目录）；inbox `~/.cache/pi-workspace-sync/inbox`。
 旧配置 `~/.config/pi-relay/config.toml` 与旧数据仓 `~/pi-relay` 仅作只读回退，不删不改。
+
+**旧脚本迁移**：未知长选项和多余位置参数在执行前返回 2。请移除旧 Relay 选项（如 `--role`、`--peer`、`--enable`、`--inject-mustdo`），按 `pws --help` 更新命令。`--no-pull` 没有等价替换；只有确实要同时禁用拉取和推送时才用 `pws sync --no-net`。
+
+`pws init --install --dry-run` 只打印模板，周期取 `[schedule].sync_every_min`，入口可用 `--entry` 指定。旧 `[schedule]` 的 `role`、`entry`、`unit_dir`、`save_every_min` 等只在 `doctor` 提示弃用，不参与调度；单元目录仍按 `--unit-dir`、`PWS_UNIT_DIR`、`PI_RELAY_UNIT_DIR` 的顺序解析。
 
 ## 数据仓权威内容与本机派生视图
 
@@ -40,7 +44,7 @@ pws selftest                              # 本地夹具自检（无网络）
 - **保护已有暂存**：首次和后续提交都只包含本机的已知 kind 对象和上述两个水位；空对象清理也只在本设备目录内进行。其他路径的暂存与工作树版本分别保留。若本机范围内已有暂存，或有暂存且远端更新需要合并，命令会明确中止，不自动 stash；请先处理暂存再重试。
 - **派生视图与冲突元数据只在本机状态目录**：`status`/`rebuild`/`readView` 读取的本机视图位于 `$stateDir/views/<kind>/<fileKey>.json`（默认 `~/.local/state/pi-workspace-sync/views`），冲突在 `$stateDir/conflicts/`；它们由全部设备的权威对象确定性重放生成，可随时 `pws rebuild` 丢弃重建。视图/冲突不属于数据仓 git 跟踪面，因此不同设备各自重算不会制造跨设备 merge 冲突。
 - **旧仓兼容与迁移**：旧数据仓历史里已有的被跟踪 `views/` 不再被读取、写入或提交，新版本也不会删除远端历史或改写旧提交；它们仅作为非权威旧缓存留在原处。迁移只需升级后跑一次 `pws rebuild`（或下一次 `pws sync`）把视图材质化到本机 `$stateDir/views`。若旧 `views/` 仍在工作树中且被跟踪，可自行决定是否清理，但不要把它当作权威数据。
-- **只读边界**：本机重建的视图只是派生展示，不是写回任务板 DB、mailbox、auto/next 等宿主状态的路径；写回只走 `pws import`（v1 为只读镜像，默认拒绝）。宿主运行态对 `status`/`rebuild`/`resolve`/sync 采集保持只读。
+- **只读边界**：本机重建的视图只是派生展示，不是写回任务板 DB、mailbox、auto/next 等宿主状态的路径；即使 `writeback.allow` 非空，v1 本机同步清单仍声明 `capabilities.writeback: false`。`pws import --dry-run` 仅列目标（退出 0），正式导入返回 `read-only-mirror`（退出 1），均不写宿主。`status`、`rebuild`、`resolve` 和同步采集也只读宿主运行态。
 
 ## 拉取失败中止
 

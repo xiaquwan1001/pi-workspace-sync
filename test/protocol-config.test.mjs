@@ -64,6 +64,8 @@ test('config precedence: CLI > PWS env > legacy env > file > default', () => {
       PWS_HOST: 'env-host',
       PI_RELAY_HOST: 'legacy-env-host',
       PWS_STATE_DIR: path.join(home, 'state-env'),
+      PI_RELAY_UNIT_DIR: path.join(home, 'legacy-units'),
+      PWS_UNIT_DIR: path.join(home, 'units'),
     },
     argv: { host: 'cli-host' },
     cwd: home,
@@ -72,6 +74,8 @@ test('config precedence: CLI > PWS env > legacy env > file > default', () => {
   assert.equal(ctx.sources.host, 'cli');
   assert.equal(ctx.deviceId, 'dev-file');
   assert.equal(ctx.config.schedule.sync_every_min, 12);
+  assert.equal(ctx.paths.unitDir, path.join(home, 'units'));
+  assert.deepEqual(ctx.warnings.filter((w) => w.includes('schedule.')), []);
   assert.equal(ctx.config.data.remote, 'file-remote');
   assert.equal(ctx.paths.stateDir, path.join(home, 'state-env'));
   assert.equal(ctx.sources['state.dir'], 'env');
@@ -111,10 +115,17 @@ test('legacy config dir read-only fallback with flag', () => {
   const home = tmpHome('legacycfg');
   const oldDir = path.join(home, '.config', 'pi-relay');
   fs.mkdirSync(oldDir, { recursive: true });
-  fs.writeFileSync(path.join(oldDir, 'config.toml'), '[device]\nid = "dev-old-cfg"\n');
+  fs.writeFileSync(path.join(oldDir, 'config.toml'), [
+    '[device]', 'id = "dev-old-cfg"',
+    '[data]', 'repo_dir = "~/pi-relay"',
+    '[sync]', 'repo_dir = "~/pi-relay"',
+  ].join('\n'));
   const ctx = loadConfig({ home, hostname: 'h', env: { HOME: home }, cwd: home });
   assert.equal(ctx.configLegacy, true);
   assert.equal(ctx.deviceId, 'dev-old-cfg');
+  assert.equal(ctx.paths.legacyDir, path.join(home, 'pi-relay'));
+  assert.equal(ctx.paths.dataDir, ctx.paths.defaultDataDir);
+  assert.equal(ctx.paths.syncDataDir, ctx.paths.defaultDataDir);
   assert.equal(ctx.configPath, path.join(oldDir, 'config.toml'));
   assert.equal(ctx.configDir, path.join(home, '.config', 'pi-workspace-sync'));
 });

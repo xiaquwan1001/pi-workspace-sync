@@ -112,10 +112,6 @@ export const LEGACY_ENV_MAP = Object.freeze({
 const DEPRECATED_TOP_LEVEL = new Set([
   'host', 'peer', 'hosts', 'registry', 'lanes', 'ssh', 'hub', 'take', 'save', 'harvest',
 ]);
-const TOP_LEVEL_KEYS = new Set([
-  'data', 'state', 'device', 'sync', 'writeback', 'legacy', 'pi', 'schedule',
-  ...DEPRECATED_TOP_LEVEL,
-]);
 
 const DEPRECATED_SECTION_KEYS = {
   registry: new Set(['path', 'flavor_default']),
@@ -193,34 +189,24 @@ export function validateConfig(config) {
   if (!config || typeof config !== 'object' || Array.isArray(config)) {
     return { ok: false, errors: ['config must be an object'], warnings };
   }
-  for (const key of Object.keys(config)) {
-    if (DEPRECATED_TOP_LEVEL.has(key)) {
-      warnings.push(`deprecated key: ${key}`);
-    } else if (!TOP_LEVEL_KEYS.has(key)) {
-      warnings.push(`unknown top-level key: ${key}`);
+  // [schedule] 同时包含当前键和旧 Relay 键，每个字段只分类一次。
+  for (const [section, value] of Object.entries(config)) {
+    if (DEPRECATED_TOP_LEVEL.has(section)) {
+      warnings.push(`deprecated key: ${section}`);
+    } else if (!Object.hasOwn(SECTION_KEYS, section)) {
+      warnings.push(`unknown top-level key: ${section}`);
+      continue;
     }
-  }
-  for (const [section, depKeys] of Object.entries(DEPRECATED_SECTION_KEYS)) {
-    const value = config[section];
-    if (value === undefined) continue;
+    const allowed = SECTION_KEYS[section];
+    const deprecated = DEPRECATED_SECTION_KEYS[section];
+    if (value === undefined || (!allowed && !deprecated)) continue;
     if (typeof value !== 'object' || value === null || Array.isArray(value)) {
       errors.push(`${section} must be an object`);
       continue;
     }
     for (const key of Object.keys(value)) {
-      if (depKeys.has(key)) warnings.push(`deprecated key: ${section}.${key}`);
-      else warnings.push(`unknown key: ${section}.${key}`);
-    }
-  }
-  for (const [section, allowed] of Object.entries(SECTION_KEYS)) {
-    const value = config[section];
-    if (value === undefined) continue;
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-      errors.push(`${section} must be an object`);
-      continue;
-    }
-    for (const key of Object.keys(value)) {
-      if (!allowed.has(key)) warnings.push(`unknown key: ${section}.${key}`);
+      if (deprecated?.has(key)) warnings.push(`deprecated key: ${section}.${key}`);
+      else if (!allowed?.has(key)) warnings.push(`unknown key: ${section}.${key}`);
     }
   }
   const num = (val, name, { min = -Infinity } = {}) => {
