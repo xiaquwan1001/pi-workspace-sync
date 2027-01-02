@@ -179,6 +179,31 @@ for (const mode of ['sync', 'publish']) {
     }
   });
 
+  test(`${mode}：重试前远端同设备有新输入，不重放、不做第二次 push`, async (t) => {
+    const f = fixture(t);
+    f.hook('device/.git/hooks/pre-push', `
+      echo push >> .git/pushes
+      if [ "$(wc -l < .git/pushes)" -eq 1 ]; then
+        unset $(git rev-parse --local-env-vars)
+        mkdir -p ../peer/sync
+        echo '{"seq":9}' > ../peer/sync/manifest-dev-a.json
+        git -C ../peer add -- sync/manifest-dev-a.json
+        git -C ../peer -c user.name=peer -c user.email=peer@localhost commit -qm advanced
+        git -C ../peer push -q origin HEAD
+      fi`);
+    const before = f.head();
+    const res = await f.run(mode);
+    assert.equal(res.rc, mode === 'sync' ? 3 : 1);
+    assert.match(res.push?.detail || res.error || res.detail, /人工/);
+    assert.equal(f.pushes(), 1);
+    assert.equal(f.remote(), f.git('peer', 'rev-parse', 'HEAD'));
+    assert.equal(f.git('remote.git', 'ls-tree', '-r', '--name-only', branch), 'sync/manifest-dev-a.json');
+    assert.equal(f.git('device', 'rev-parse', 'HEAD^'), before);
+    assert.equal(f.git('device', 'ls-tree', '-r', '--name-only', 'HEAD'), epoch);
+    assert.notEqual((await f.run(mode)).rc, 0);
+    assert.equal(f.pushes(), 1);
+  });
+
   test(`${mode}：服务端 hook 明确拒绝立即失败，不反复推送`, async (t) => {
     const f = fixture(t, { reject: true });
     const before = f.remote();

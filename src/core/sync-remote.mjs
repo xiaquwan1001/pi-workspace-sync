@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { git } from './util.mjs';
+import { BASELINE_REASON, reviewMessage } from './sync/device-base.mjs';
 
 // 重放沿用原作者。只查配置键名，按字段补齐本次 pull 缺失的提交者身份。
 function rebaseEnv(root) {
@@ -18,7 +19,7 @@ function rebaseEnv(root) {
 }
 
 // 暂存区非空时，rebase --autostash 会混合暂存/未暂存版本。只验证无需整合远端的情形。
-export function pullForSync(root, remote, branch) {
+export function pullForSync(root, remote, branch, guard) {
   const staged = git(root, ['diff', '--cached', '--quiet', '--ita-visible-in-index']);
   if (staged.rc > 1) return { rc: staged.rc, detail: '无法检查暂存区' };
   const args = staged.rc === 1 ? ['fetch'] : ['pull', '--no-rebase', '--ff-only', '--no-autostash'];
@@ -33,7 +34,15 @@ export function pullForSync(root, remote, branch) {
     return { rc: 0, skipped: true, reason: 'up-to-date' };
   }
   if (ff.rc === 0) return { rc: 0, strategy: 'ff-only' };
-  const rb = git(root, ['pull', '--rebase', '--no-autostash', '--quiet', remote, branch], {
+  // ff-only 失败时 FETCH_HEAD 可能陈旧；重新取一次，核对后只重放到刚检查的版本。
+  const fetched = git(root, ['fetch', '--quiet', remote, branch], { timeout: 120000 });
+  if (fetched.rc !== 0) return { rc: fetched.rc, strategy: 'failed', detail: fetched.err.trim().slice(-400) };
+  if (git(root, ['merge-base', 'HEAD', 'FETCH_HEAD']).rc !== 0) {
+    return { rc: ff.rc, strategy: 'failed', detail: '无法确认公共历史，拒绝重放' };
+  }
+  const baseline = guard?.check({ rc: 0 });
+  if (baseline) return { rc: ff.rc, strategy: 'failed', detail: reviewMessage, baseline };
+  const rb = git(root, ['rebase', '--no-autostash', '--quiet', 'FETCH_HEAD'], {
     timeout: 180000, env: rebaseEnv(root),
   });
   if (rb.rc === 0) return { rc: 0, strategy: 'rebase' };
@@ -53,16 +62,21 @@ function retryablePush({ rc, out, err }) {
 }
 
 // attempts 统计拉取开始的轮次（包括拉取失败的那轮）。只有异步 sync 传入 pause，publish 须同步返回。
-export function pushWithRetries(root, remote, branch, { retries = 3, pause, detailLimit = 400 } = {}) {
+export function pushWithRetries(root, remote, branch, { retries = 3, pause, detailLimit = 400, guard } = {}) {
   const limit = Number.isFinite(retries) ? Math.max(1, Math.floor(retries)) : 3;
   function attempt(attempts) {
     const meta = { attempts, remote, remotes: [remote] };
-    const pull = pullForSync(root, remote, branch);
+    const pull = pullForSync(root, remote, branch, guard);
+    const baseline = pull.baseline || (pull.rc === 0 && guard.check(pull));
+    if (baseline) return { ...meta, rc: 1, skipped: true, stage: 'pull', reason: BASELINE_REASON, detail: reviewMessage, baseline };
     if (pull.rc !== 0) return { ...meta, rc: pull.rc, detail: pull.detail, stage: 'pull' };
     const push = git(root, ['push', '--porcelain', remote, `HEAD:refs/heads/${branch}`], {
       timeout: 180000, env: { LC_ALL: 'C' },
     });
-    if (push.rc === 0) return { ...meta, rc: 0, detail: '' };
+    if (push.rc === 0) {
+      guard.published();
+      return { ...meta, rc: 0, detail: '' };
+    }
     if (attempts < limit && retryablePush(push)) {
       const next = () => attempt(attempts + 1);
       return pause ? pause().then(next) : next();

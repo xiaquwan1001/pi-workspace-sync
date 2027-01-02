@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { main, parseArgv } from '../bin/pws.mjs';
+import { commitOwn } from '../src/core/publish.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const V2_COMMANDS = ['init', 'doctor', 'status', 'sync', 'export', 'import', 'resolve', 'rebuild', 'pullself', 'selftest'];
@@ -379,9 +380,18 @@ test('writeback.allow 非空仍发布只读能力，import 只预览、正式拒
   const init = JSON.parse((await runCli(['init', '--json'], home)).out);
   const target = path.join(home, '.pi', 'agent', 'state', 'auto', 'next', 'item.json');
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.writeFileSync(target, '{"next":"source"}');
   const manifest = path.join(init.data_dir, 'sync', 'manifest-dev-a.json');
   fs.writeFileSync(manifest, JSON.stringify({ capabilities: { writeback: true } }));
+  const blocked = await runCli(['sync', '--no-net', '--adapter', 'auto-next'], home);
+  assert.equal(blocked.rc, 3);
+  assert.match(blocked.err, /device-baseline.*人工/);
+  // 明确造旧仓，核对已知空源并人工建立基线；不允许认领任意未跟踪水位。
+  assert.equal(commitOwn(init.data_dir, 'dev-a', 'legacy').committed, true);
+  const aligned = JSON.parse((await runCli(['sync', '--no-net', '--adapter', 'auto-next', '--json'], home)).out);
+  assert.equal(aligned.commit.committed, false);
+  assert.equal(JSON.parse(fs.readFileSync(manifest)).capabilities.writeback, true);
+  fs.writeFileSync(path.join(path.dirname(aligned.views_dir), 'device-base-dev-a.json'), JSON.stringify(aligned.baseline.review));
+  fs.writeFileSync(target, '{"next":"source"}');
   const sync = await runCli(['sync', '--no-net', '--adapter', 'auto-next', '--json'], home);
   assert.equal(sync.rc, 0, sync.err || sync.out);
   assert.equal(JSON.parse(sync.out).no_net, true);

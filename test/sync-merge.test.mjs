@@ -310,10 +310,16 @@ test('0 字节/截断 object 被剔除跳过；views 只含有效对象', async 
   assert.equal(read0.skipped.empty, 1);
   assert.equal(read0.skipped.invalid, 1);
 
-  // sync 会剔除 0 字节 object 文件；截断 JSON 不进入 view
+  // 不能顺手提交来历不明的非空文件；核实隔离后仍清理本设备的空残片。
+  const blocked = await syncEngine({ cfgCtx: c.cfgCtx, adapters: async () => [], noNet: true });
+  assert.equal(blocked.baseline.reason, 'dirty-inputs');
+  assert.equal(blocked.commit.committed, false);
+  assert.equal(fs.existsSync(emptyPath), true);
+  fs.renameSync(brokenPath, path.join(c.root, 'broken.json'));
   const res = await syncEngine({ cfgCtx: c.cfgCtx, adapters: async () => [], noNet: true });
   assert.ok(res.pruned.includes('objects/auto.next/dev-a/empty.json'), '0-byte object pruned');
   assert.ok(!fs.existsSync(emptyPath));
+  fs.renameSync(path.join(c.root, 'broken.json'), brokenPath); // 截断 JSON 仍不得进入 view
   const stats = buildViews({ repoRoot: c.repo, stateDir: c.stateDir });
   assert.equal(stats.views, 1);
   assert.ok(!fs.existsSync(path.join(c.stateDir, 'views', 'auto.next', 'empty.json')));

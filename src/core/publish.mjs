@@ -4,6 +4,7 @@ import { KINDS } from '../protocol/index.mjs';
 import { assertSafeDeviceId, git, isDir } from './util.mjs';
 import { currentBranch, remoteNames } from './gitops.mjs';
 import { pushWithRetries } from './sync-remote.mjs';
+import { deviceGuard, reviewMessage } from './sync/device-base.mjs';
 import { DATA_REPO_WRITE_LOCK, withLock } from './locks.mjs';
 
 export function emptyObjects(root) {
@@ -102,13 +103,22 @@ function publishLocked(cfgCtx, message, { dry = false } = {}) {
   if (!isDir(path.join(root, '.git'))) return { rc: 0, skipped: `${root} 不是 git 仓库，跳过发布` };
   const deviceId = String(cfgCtx.deviceId ?? cfgCtx.config?.device?.id ?? '').trim();
   try { assertSafeDeviceId(deviceId); } catch (err) { return { rc: 1, error: err.message }; }
+  const remote = cfgCtx.config.data?.remote || 'origin';
+  const names = remoteNames(root);
+  const guard = deviceGuard({ root, stateDir: cfgCtx.paths.stateDir, deviceId, remote,
+    branch: cfgCtx.config.data?.branch || 'sync/v1', hasRemote: names.includes(remote), cfgCtx });
+  if (!dry) {
+    const error = deviceWriteError(root, deviceId);
+    if (error) return { rc: 1, error };
+    const baseline = guard.check(null, { prepare: true });
+    if (baseline) return { rc: names.includes(remote) ? 1 : 2, error: reviewMessage, baseline };
+  }
   const commit = commitOwn(root, deviceId, message, { dry });
   if (commit.error) return { rc: 1, error: commit.error };
   if (dry) return { rc: 0, dry, detail: commit.detail };
   const branch = currentBranch(root);
   if (!branch) return { rc: 1, error: '数据仓不在分支上，跳过发布' };
-  const remote = cfgCtx.config.data?.remote || 'origin';
-  const names = remoteNames(root);
+  guard.checkpoint(false);
   if (!names.includes(remote)) {
     return { rc: 2, error: `data.remote "${remote}" 在 ${root} 中不存在（现有 remote: ${names.join(', ') || '无'}）` };
   }
@@ -120,7 +130,8 @@ function publishLocked(cfgCtx, message, { dry = false } = {}) {
       if (ahead.rc === 0 && ahead.out.trim() === '0') return { rc: 0, detail: '', remotes: [remote] };
     }
   }
-  const res = pushWithRetries(root, remote, branch, { detailLimit: 600 });
+  const res = pushWithRetries(root, remote, branch, { detailLimit: 600, guard });
+  if (res.baseline) return { rc: 1, error: res.detail, baseline: res.baseline };
   if (res.rc !== 0) return { rc: 1, detail: `${remote}: ${res.detail}`, remotes: [remote] };
   return { rc: 0, detail: '', remotes: [remote] };
 }

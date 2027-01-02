@@ -363,6 +363,18 @@ test('旧仓已有跟踪 views/：兼容忽略、不提交不删除旧历史，�
   const d = cloneDevice(root, remote, 'a', 'dev-a', branch);
   const oldViewBefore = fs.readFileSync(path.join(d.repoDir, 'views', 'auto.next', 'old.json'), 'utf8');
 
+  // 旧数据仓没有本机基线，不能直接猜测来源。以已知种子为独立对照，人工确认后再跑原增量。
+  const blocked = await syncEngine({ cfgCtx: d.cfgCtx, adapters: async () => [] });
+  assert.equal(blocked.abort_reason, 'device-baseline');
+  assert.equal(blocked.baseline.review, undefined);
+  const aligned = await syncEngine({ cfgCtx: d.cfgCtx, adapters: async () => ({
+    objects: [oldObj], completeKinds: ['auto.next'],
+  }) });
+  assert.equal(aligned.rc, 0);
+  assert.equal(aligned.push.skipped, true);
+  assert.equal(gitRun(d.repoDir, ['rev-parse', 'HEAD']).out, seedHead);
+  writeJson(path.join(d.stateDir, 'device-base-dev-a.json'), aligned.baseline.review);
+
   const res = await syncEngine({
     cfgCtx: d.cfgCtx,
     adapters: async () => [nextObj('dev-a', 'new-key', 'new-value', '2026-01-02T00:00:00.000Z')],

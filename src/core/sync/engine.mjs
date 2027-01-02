@@ -20,6 +20,7 @@ import {
 } from './store.mjs';
 import { readManifest, updateManifest, writeManifest } from './manifest.mjs';
 import { buildViews } from './views.mjs';
+import { BASELINE_REASON, compareSource, deviceGuard, reviewMessage } from './device-base.mjs';
 
 function listOf(value) {
   if (value === undefined || value === null || value === '') return [];
@@ -226,6 +227,14 @@ function planObjectWrites(repoRoot, deviceId, objects, maxBytes) {
   return { wouldWrite, unchanged, invalid, errors };
 }
 
+function stopForBaseline(out, baseline) {
+  delete out._adapterStats;
+  return { ...out, rc: EXIT.DEGRADED, degraded: true, ok: false, aborted: true,
+    abort_reason: BASELINE_REASON, retryable: false, baseline,
+    commit: out.commit || { committed: false, reason: BASELINE_REASON },
+    push: { ...out.push, skipped: true, reason: BASELINE_REASON, detail: reviewMessage } };
+}
+
 export async function syncEngine({
   cfgCtx,
   args = {},
@@ -262,13 +271,14 @@ export async function syncEngine({
     const gitRepo = isGitRepo(repoRoot);
     const remotes = gitRepo ? remoteNames(repoRoot) : [];
     const hasRemote = remotes.includes(remote);
+    const guard = deviceGuard({ root: repoRoot, stateDir, deviceId, remote, branch, hasRemote, cfgCtx });
 
     // 1) pull 后再读水位，避免旧副本用拉取前的 manifest/epoch 覆盖刚取回的进度。
     let pull = { rc: 0, skipped: true };
     let writeError = !dryRun && deviceWriteError(repoRoot, deviceId);
     if (!writeError && !pushOnly && !noNet && !dryRun) {
       pull = gitRepo && hasRemote
-        ? pullForSync(repoRoot, remote, branch)
+        ? pullForSync(repoRoot, remote, branch, guard)
         : { rc: 0, skipped: true, reason: gitRepo ? `no-remote:${remote}` : 'not-git' };
     }
     if (!writeError && !dryRun && !pull.skipped && pull.rc === 0) writeError = deviceWriteError(repoRoot, deviceId);
@@ -320,6 +330,8 @@ export async function syncEngine({
       out.aborted = true;
       out.abort_reason = 'pull-failed';
       out.retryable = true;
+      // 保留 ARCH-07 的拉取失败契约；额外标出禁止无人值守重放的同设备分叉。
+      if (pull.baseline) out.baseline = pull.baseline;
       out.push = { rc: 0, skipped: true, reason: 'pull-failed', remotes: [] };
       // 不写任何本地状态（含 journal/views/conflicts/manifest），严格保留原状态等待重试。
       return out;
@@ -346,6 +358,14 @@ export async function syncEngine({
       out.adapter_status = collected.adapterStatus;
       out.complete_kinds = [...collected.completeKinds].sort();
       out._adapterStats = collected.adapterStats;
+    }
+
+    const baseline = guard.check(pull, { review: !dryRun && !pushOnly });
+    if (baseline) {
+      const same = baseline.review && compareSource(repoRoot, deviceId, collected, listOf(args.kind ?? args.kinds));
+      if (same !== 'complete') delete baseline.review;
+      out.baseline = baseline;
+      if (!dryRun && !same) return stopForBaseline(out, baseline);
     }
 
     // 2b) 比较本设备已提交观测集合与当前完整集合，为消失的 key 生成 tombstone。
@@ -385,6 +405,8 @@ export async function syncEngine({
       out.invalid = plan.invalid;
       out.invalid_objects = plan.errors.slice(0, 20);
       out.would_write = plan.wouldWrite;
+    } else if (baseline) {
+      out.unchanged = objects.length;
     } else if (!pushOnly) {
       out.pruned = pruneEmptyObjects(repoRoot, deviceId);
       out.git_empty_objects = gitRepo ? emptyObjects(repoRoot) : [];
@@ -413,6 +435,13 @@ export async function syncEngine({
         winner: c.winner,
         conflicts: c.conflicts,
       }));
+
+      // 同值追赶只重建本机视图，不改权威输入、不发布，也不认领拉到的版本。
+      if (baseline && !dryRun) {
+        delete out._adapterStats;
+        return { ...out, commit: { committed: false, reason: BASELINE_REASON },
+          push: { ...out.push, reason: BASELINE_REASON, detail: reviewMessage } };
+      }
 
       // 4) manifest / epoch
       if (!dryRun) {
@@ -455,6 +484,8 @@ export async function syncEngine({
       }
     }
 
+    if (!dryRun && !out.commit?.error) guard.checkpoint(!pushOnly);
+
     // 6) push（默认最多 3 轮；断网/远端不可达降级 rc=3 且本地进度保留）
     if (!dryRun && !noNet && !out.commit?.error) {
       if (!gitRepo) {
@@ -463,8 +494,9 @@ export async function syncEngine({
         out.push = { rc: 0, skipped: true, reason: `no-remote:${remote}` };
       } else {
         out.push = await pushWithRetries(repoRoot, remote, branch, {
-          retries: cfg.sync?.push_retries, pause: () => sleep(50),
+          retries: cfg.sync?.push_retries, pause: () => sleep(50), guard,
         });
+        if (out.push.baseline) return stopForBaseline(out, out.push.baseline);
         if (out.push.rc !== 0) out.degraded = true;
       }
     }
